@@ -1,4 +1,7 @@
-import { readStatus, statusFailure } from './statusRetry';
+import { monitor } from './monitor';
+import { previewCleanup, protectionKey } from './workflowTools';
+import { registerWorkflows } from './workflows';
+import { readStatus } from './statusRetry';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -16,10 +19,9 @@ import {
   FailureFilter,
   SortBy,
   SortDirection,
-  downloadProgress,
 } from './cacheTreeProvider';
 import { loadConfig, ServiceXConfig, EndpointConfig } from './config';
-import { deleteCacheRecords, scanDirectory, readCacheRecords, validateDatabase, outputPaths, setLabel } from './cacheDb';
+import { deleteCacheRecords, scanDirectory, validateDatabase, outputPaths, setLabel } from './cacheDb';
 import { pickDateFilter, pickFailureFilter, pickMulti } from './filterPrompts';
 import { pythonFileListLiteral } from './pythonRepr';
 import { decodeQastle, pythonInterpreterCandidates } from './pythonBridge';
@@ -271,150 +273,6 @@ function makeSetGrouping(provider: CacheTreeProvider, contextKey: string): (enab
   };
 }
 
-const LIVE_POLL_INTERVAL_MS = 5000;
-
-/** What one poll tick fetches for an entry and merges back in via
- *  CacheTreeProvider.updateEntry - the dashboard only has remote status to
- *  go on, while the cache panel also re-scans local disk (its progress bar
- *  and size depend on that, not on remote completion). */
-type PollFn = (entry: CacheEntry, endpoint: EndpointConfig) => Promise<Partial<CacheEntry>>;
-
-/**
- * While a still-running row is expanded, polls it every few seconds via
- * `pollEntry` and merges the result back into the tree (CacheTreeProvider.
- * updateEntry) - so the progress bar and other live details stay current
- * without the user having to manually refresh. Stops automatically once the
- * transform reaches a terminal status, the row is collapsed, the entry
- * disappears from the tree (e.g. an intervening full refresh dropped it), or
- * the extension deactivates. Only ever polls rows the user actually has
- * expanded - never the whole list - so this doesn't turn into another
- * source of unbounded background requests. Shared by both panels; each
- * calls this with its own `pollEntry` and its own independent timer map.
- */
-function registerLivePolling(
-  context: vscode.ExtensionContext,
-  treeView: vscode.TreeView<unknown>,
-  provider: CacheTreeProvider,
-  pollEntry: PollFn
-): void {
-  const timers = new Map<string, ReturnType<typeof setInterval>>();
-
-  const stop = (requestId: string) => {
-    const timer = timers.get(requestId);
-    if (timer) {
-      clearInterval(timer);
-      timers.delete(requestId);
-    }
-  };
-
-  const expanded = new Set<string>();
-  const start = (entry: CacheEntry) => {
-    if (entry.stale || (isTerminalStatus(entry.status) && !entry.awaitingDownload)) return;
-    const requestId = entry.requestId;
-    if (timers.has(requestId) || !entry.backend) return;
-    let busy = false;
-    const timer = setInterval(async () => {
-      if (busy) return;
-      const current = provider.getEntries().find(e => e.requestId === requestId);
-      if (!current || current.stale || !current.backend ||
-          (isTerminalStatus(current.status) && !current.awaitingDownload)) return stop(requestId);
-      const active = () => timers.get(requestId) === timer && provider.getEntries().includes(current);
-      busy = true;
-      try {
-        const endpoint = resolveConfig().endpoints.find((e) => e.name === current.backend);
-        if (!endpoint) {
-          stop(requestId);
-          return;
-        }
-        const patch = await readStatus(() => pollEntry(current, endpoint), active);
-        if (!active()) return;
-        const stillShown = provider.updateEntry(requestId, patch);
-        if (!stillShown || (patch.status && isTerminalStatus(patch.status) && !patch.awaitingDownload)) {
-          stop(requestId);
-        }
-      } catch (error) {
-        if (!active()) return;
-        stop(requestId);
-        provider.updateEntry(requestId, {
-          status: statusFailure(error), stale: true, awaitingDownload: false,
-        });
-      } finally {
-        busy = false;
-      }
-    }, LIVE_POLL_INTERVAL_MS);
-    timers.set(requestId, timer);
-  };
-
-  const resume = () => {
-    for (const entry of provider.getEntries()) {
-      if (expanded.has(entry.requestId)) start(entry);
-    }
-  };
-  context.subscriptions.push(
-    treeView.onDidExpandElement(({ element }) => {
-      if (!(element instanceof RequestItem)) return;
-      expanded.add(element.entry.requestId);
-      start(element.entry);
-    }),
-    provider.onDidChangeTreeData(resume),
-    provider.onDidLoad(resume)
-  );
-
-  context.subscriptions.push(
-    treeView.onDidCollapseElement(({ element }) => {
-      if (element instanceof RequestItem) {
-        expanded.delete(element.entry.requestId);
-        stop(element.entry.requestId);
-      }
-    })
-  );
-
-  context.subscriptions.push({
-    dispose: () => {
-      for (const timer of timers.values()) {
-        clearInterval(timer);
-      }
-      timers.clear();
-    },
-  });
-}
-
-/** Dashboard poll: remote status only - there's no local file data at all
- *  for a dashboard entry. */
-const pollDashboardEntry: PollFn = async (entry, endpoint) => {
-  const status = await getServiceXApi(endpoint).getTransformStatus(entry.requestId);
-  return {
-    status: status.status,
-    submitTime: status.submitTime,
-    finishTime: status.finishTime,
-    files: status.files,
-    filesCompleted: status.filesCompleted,
-    filesFailed: status.filesFailed,
-  };
-};
-
-/** Cache panel poll: remote status, plus a fresh disk scan - its progress
- *  bar and size row are driven by what's actually downloaded (sizeBytes/
- *  downloadedFiles), which a plain status call alone wouldn't move. */
-const pollCacheEntry: PollFn = async (entry, endpoint) => {
-  const status = await getServiceXApi(endpoint).getTransformStatus(entry.requestId);
-  if (entry.cacheRoot && entry.cacheRoot !== resolveCachePath()) throw new Error('Cache changed. Refresh required.');
-  const local = status.status === 'Complete'
-    ? readCacheRecords(resolveConfig().cachePath).records.find(r =>
-        r.request_id === entry.requestId && r.status !== 'SUBMITTED')
-    : undefined;
-  const dir = typeof local?.data_dir === 'string' && path.isAbsolute(local.data_dir) ? local.data_dir : entry.dataDir;
-  return {
-    status: status.status,
-    submitTime: status.submitTime,
-    finishTime: status.finishTime,
-    files: status.files,
-    filesCompleted: status.filesCompleted,
-    filesFailed: status.filesFailed,
-    ...await downloadProgress(local ?? {}, dir, status),
-  };
-};
-
 function cleanupSummary(entries: CacheEntry[]): string {
   const counts = new Map<string, number>();
   for (const entry of entries) {
@@ -431,7 +289,6 @@ export function activate(context: vscode.ExtensionContext) {
   });
   context.subscriptions.push(treeView);
   vscode.commands.executeCommand('setContext', 'servicex.groupingEnabled', true);
-  registerLivePolling(context, treeView, cacheTreeProvider, pollCacheEntry);
 
   // Derive totals from the same unfiltered snapshot as the tree. This also
   // updates on poll ticks without starting a second recursive disk walk.
@@ -460,7 +317,7 @@ export function activate(context: vscode.ExtensionContext) {
   }
 
   let deleting = false;
-  async function remove(entries: CacheEntry[], message: string, action: string, single = false) {
+  async function remove(entries: CacheEntry[], message: string, action: string, single = false, routine = false) {
     if (deleting || !entries.length) return;
     deleting = true;
     let started = false;
@@ -468,11 +325,35 @@ export function activate(context: vscode.ExtensionContext) {
       const root = checkedRoot(entries);
       if (!root) return;
       await validateDatabase(root);
+      const protectedRows = () => entries.filter(e => context.globalState.get(protectionKey(e), false));
+      const protectedIds = protectedRows().map(e => e.requestId);
+      const protectedCount = protectedIds.length;
+      if (protectedCount && routine) {
+        vscode.window.showWarningMessage('Protection changed. Review the plan again.');
+        return;
+      }
+      if (protectedCount) message += ` This includes ${protectedCount} protected request(s).`;
       const preserve = `${action} and Keep Labels`;
       const choice = await vscode.window.showWarningMessage(
         message, { modal: true, detail: `Cache folder: ${root}` }, action, preserve
       );
       if ((choice !== action && choice !== preserve) || checkedRoot(entries) !== root) return;
+      if (routine) {
+        const eligible = new Set(groupByTitle(cacheTreeProvider.getEntries())
+          .flatMap(g => computeCleanPlan(g.entries)).map(e => e.requestId));
+        if (entries.some(e => e.cacheRoot && !eligible.has(e.requestId))) {
+          vscode.window.showWarningMessage('Cleanup candidates changed. Review the plan again.');
+          return;
+        }
+      }
+      if (JSON.stringify(protectedRows().map(e => e.requestId)) !== JSON.stringify(protectedIds)) {
+        vscode.window.showWarningMessage('Protection changed. Review the selection again.');
+        return;
+      }
+      if (protectedCount && await vscode.window.showWarningMessage(
+        'Permanently delete protected requests?', { modal: true, detail: protectedIds.join('\n') },
+        'Delete Protected Requests') !== 'Delete Protected Requests') return;
+      if (checkedRoot(entries) !== root) return;
       started = true;
       const ids = entries.map(entry => entry.requestId);
       const result = await vscode.window.withProgress(
@@ -542,7 +423,9 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.window.showInformationMessage('Nothing to clean - every group is already tidy.');
         return;
       }
-      await remove(plan, `Clean ${plan.length} cached request(s) across all groups (${cleanupSummary(plan)})?`, 'Clean');
+      const selected = await previewCleanup(plan, cacheTreeProvider);
+      await remove(selected, `Clean ${selected.length} cached request(s) across all groups (${cleanupSummary(selected)})?`,
+        'Clean', false, true);
     })
   );
 
@@ -582,9 +465,13 @@ export function activate(context: vscode.ExtensionContext) {
     'servicex.dashboardGroupingEnabled',
     dashboardTreeProvider.isGroupingEnabled()
   );
-  registerLivePolling(context, dashboardTreeView, dashboardTreeProvider, pollDashboardEntry);
 
   const updateDashboardFilterMessage = makeUpdateFilterMessage(dashboardTreeProvider, dashboardTreeView);
+  const cache = { provider: cacheTreeProvider, view: treeView, updateFilters: updateFilterMessage };
+  const dashboard = { provider: dashboardTreeProvider, view: dashboardTreeView, updateFilters: updateDashboardFilterMessage };
+  monitor(context, cache, dashboard, resolveConfig);
+  registerWorkflows(context, cache, dashboard, resolveConfig,
+    selection => decodeForDisplay(selection, path.join(context.extensionPath, 'resources', 'decode_qastle.py')));
 
   context.subscriptions.push(
     vscode.commands.registerCommand('servicex.refreshDashboard', () => dashboardTreeProvider.refresh())
@@ -695,12 +582,12 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
       const filterWarning = cacheTreeProvider.hasActiveFilter()
-        ? ' A filter is currently active - Clean will still remove matching requests for ' +
-          "this title even if they aren't shown in the tree right now."
+        ? ' A filter is currently active. Hidden requests selected in the preview are included.'
         : '';
-      await remove(toDelete,
-        `Delete ${toDelete.length} cached request(s) for '${item.title}' (${cleanupSummary(toDelete)})?` + filterWarning,
-        'Delete');
+      const selected = await previewCleanup(toDelete, cacheTreeProvider);
+      await remove(selected,
+        `Delete ${selected.length} cached request(s) for '${item.title}' (${cleanupSummary(selected)})?` + filterWarning,
+        'Delete', false, true);
     })
   );
 

@@ -274,6 +274,38 @@ suite('serviceXApi.ts', () => {
     await assert.rejects(() => api.cancelTransform('req-1'), /ServiceX WebAPI error 500/);
   });
 
+  test('ETA requires all successful results and valid byte sizes', async () => {
+    const good = { transform_status: 'success', 'total-bytes': 120 };
+    mockFetch([
+      { status: 200, body: { access_token: makeJwt(Date.now() / 1000 + 3600) } },
+      { status: 200, body: { capabilities: ['poll_local_transformation_results'] } },
+      { status: 200, body: { results: [good] } },
+      { status: 200, body: { results: [good, { transform_status: 'success' }] } },
+      { status: 200, body: { results: [good, good] } },
+    ]);
+    const api = new ServiceXApi('https://example.org', 'test');
+    assert.strictEqual(await api.getTransformSize('a', 2), undefined);
+    assert.strictEqual(await api.getTransformSize('a', 2), undefined);
+    assert.strictEqual(await api.getTransformSize('a', 2), 240);
+  });
+
+  test('failure details use only explicit failures and safe numeric fields', async () => {
+    mockFetch([
+      { status: 200, body: { access_token: makeJwt(Date.now() / 1000 + 3600) } },
+      { status: 200, body: { request_id: 'a', 'log-url': 'https://example.org/log' } },
+      { status: 200, body: { capabilities: ['poll_local_transformation_results'] } },
+      { status: 200, body: { results: [
+        { transform_status: 'failed', 'file-id': 4, 'exit-code': 3, message: 'secret' },
+        { transform_status: 'success' }, { transform_status: 'running' },
+      ] } },
+    ]);
+    const api = new ServiceXApi('https://example.org', 'test');
+    const request = await api.getTransformStatus('a');
+    assert.strictEqual(request.logUrl, 'https://example.org/log');
+    assert.strictEqual(request.countsKnown, false);
+    assert.deepStrictEqual(await api.getFailureRows('a'), ['File 4 failed (exit 3)']);
+  });
+
   test('getTransformSize sums total-bytes from successful results when the backend has the capability', async () => {
     const { calls } = mockFetch([
       { status: 200, body: { access_token: makeJwt(Date.now() / 1000 + 3600) } },

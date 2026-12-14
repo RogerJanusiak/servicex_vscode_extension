@@ -34,6 +34,47 @@ Right-clicking a single request also gives you:
 - **Show Query** - opens the query that produced the request in a scratch
   editor. See below.
 
+## Find and compare runs
+
+Use **ServiceX: Find Transform** to search by ID, title or label across both
+views, including hidden rows and older dashboard entries. Use **Look Up
+Request ID** for an explicit lookup on a chosen backend. The dashboard
+starts with 30 requests per backend. **Load More** adds 30, and **Show all
+fetched requests** applies your filters to the entire fetched history.
+
+Right-click a request and choose **Select for Comparison**, then choose
+**Compare with Selected** on a second request. The read-only diff includes
+the query, dataset, code generator and format when available. Use **Show
+Failure Details** to view counts, copy a diagnostic summary or open logs
+if the backend provides them.
+
+## Monitor a transfer
+
+Right-click **Watch Transform** to receive one notification in this window.
+For cached requests choose backend completion or local download completion.
+Watches continue when collapsed and end when you stop watching, the selected
+outcome is reached, status retries run out or the window closes.
+
+Expanded cache rows show recent disk growth and the last observed progress.
+Remaining bytes require a complete backend result listing. Estimated time
+also requires at least three consistent positive samples. Idle periods,
+missing size data and decreases in local bytes suppress the estimate.
+
+## Manage large caches
+
+- **Cache Storage Overview** shows the cache path, volume free space and
+  requests by size. Volume space can differ from a personal quota.
+  Set `servicex.minimumFreeSpaceGB` in GiB to enable low-space warnings
+  (zero disables them).
+- **Protect from Cleanup** excludes a request from routine cleaning.
+  Protection is local to the VS Code profile and cache path. Explicit
+  deletion of protected requests requires an additional confirmation.
+  Deselect any runs to retain in the cleanup preview or press Escape.
+- **Export Cached Samples** verifies complete local samples and offers
+  a Python dictionary on the clipboard or a JSON file. Duplicate titles
+  require distinct keys. Incomplete samples can be excluded or the export
+  canceled.
+
 ## Show Query
 
 The local cache doesn't keep your query - only the hash it was reduced to -
