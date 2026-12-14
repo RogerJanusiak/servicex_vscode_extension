@@ -1,3 +1,4 @@
+import * as workflowTools from '../workflowTools';
 import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -126,6 +127,18 @@ suite('extension.ts - activation', () => {
       'servicex.cancelTransform',
       'servicex.deleteAllCache',
       'servicex.cleanAllGroups',
+      'servicex.watch',
+      'servicex.stopWatch',
+      'servicex.storage',
+      'servicex.findTransform',
+      'servicex.lookup',
+      'servicex.loadMore',
+      'servicex.protect',
+      'servicex.unprotect',
+      'servicex.selectCompare',
+      'servicex.compare',
+      'servicex.failureDetails',
+      'servicex.exportSamples',
     ]) {
       assert.ok(commands.includes(id), `expected command ${id} to be registered`);
     }
@@ -133,6 +146,7 @@ suite('extension.ts - activation', () => {
 });
 
 suite('extension.ts - command handlers', () => {
+  setup(() => stub(workflowTools, 'previewCleanup', async (entries: unknown[]) => entries));
   suiteSetup(activateExtension);
 
   // The extension keeps one shared CacheTreeProvider for the whole test
@@ -149,6 +163,31 @@ suite('extension.ts - command handlers', () => {
     );
     await vscode.commands.executeCommand('servicex.openSortMenu');
     restoreStubs();
+  });
+
+  test('canceling the cleanup preview never confirms or removes requests', async () => {
+    stubConfig();
+    let touched = false;
+    stub(workflowTools, 'previewCleanup', async () => []);
+    stub(vscode.window, 'showWarningMessage', async () => { touched = true; });
+    stub(cacheDbModule, 'deleteCacheRecords', async () => { touched = true; });
+    await vscode.commands.executeCommand('servicex.cleanGroup', cancelledGroup());
+    assert.strictEqual(touched, false);
+  });
+
+  test('only selected cleanup candidates reach the deletion handler', async () => {
+    stubConfig();
+    const group = new TitleGroupItem('A', ['a', 'b'].map(requestId => makeEntry({ requestId, status: 'Fatal' })));
+    stub(workflowTools, 'previewCleanup', async () => [group.entries[1]]);
+    stub(vscode.window, 'showWarningMessage', async () => 'Delete');
+    stub(vscode.window, 'showInformationMessage', async () => undefined);
+    let removed: string[] = [];
+    stub(cacheDbModule, 'deleteCacheRecords', async (_: string, ids: string[]) => {
+      removed = ids;
+      return { removed: ids.length, failed: [] };
+    });
+    await vscode.commands.executeCommand('servicex.cleanGroup', group);
+    assert.deepStrictEqual(removed, ['b']);
   });
 
   test('a changed cache root during confirmation blocks a delete', async () => {
@@ -428,6 +467,7 @@ suite('extension.ts - command handlers', () => {
     await vscode.commands.executeCommand('servicex.openFilterMenu');
     restoreStubs();
     stubConfig();
+    stub(workflowTools, 'previewCleanup', async (entries: unknown[]) => entries);
 
     driveFilterMenu('clear');
     await vscode.commands.executeCommand('servicex.openFilterMenu');
