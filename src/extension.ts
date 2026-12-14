@@ -19,7 +19,7 @@ import {
   downloadProgress,
 } from './cacheTreeProvider';
 import { loadConfig, ServiceXConfig, EndpointConfig } from './config';
-import { deleteCacheRecord, scanDirectory, readCacheRecords, listCacheDirectories, listFiles, setLabel } from './cacheDb';
+import { deleteCacheRecords, scanDirectory, readCacheRecords, validateDatabase, outputPaths, setLabel } from './cacheDb';
 import { pickDateFilter, pickFailureFilter, pickMulti } from './filterPrompts';
 import { pythonFileListLiteral } from './pythonRepr';
 import { decodeQastle, pythonInterpreterCandidates } from './pythonBridge';
@@ -245,10 +245,10 @@ async function showFilterMenu(
 }
 
 /** The "Sort..." QuickPick - shared by the cache and dashboard panels. */
-async function showSortMenu(provider: CacheTreeProvider): Promise<void> {
+async function showSortMenu(provider: CacheTreeProvider, dashboard = false): Promise<void> {
   const current = provider.getSort();
   const pick = await vscode.window.showQuickPick(
-    SORT_CHOICES.map((choice) => ({
+    SORT_CHOICES.filter(choice => !dashboard || choice.sortBy !== 'size').map((choice) => ({
       ...choice,
       description:
         choice.sortBy === current.sortBy && choice.direction === current.direction ? 'current' : undefined,
@@ -307,52 +307,63 @@ function registerLivePolling(
     }
   };
 
+  const expanded = new Set<string>();
+  const start = (entry: CacheEntry) => {
+    if (entry.stale || (isTerminalStatus(entry.status) && !entry.awaitingDownload)) return;
+    const requestId = entry.requestId;
+    if (timers.has(requestId) || !entry.backend) return;
+    let busy = false;
+    const timer = setInterval(async () => {
+      if (busy) return;
+      const current = provider.getEntries().find(e => e.requestId === requestId);
+      if (!current || current.stale || !current.backend ||
+          (isTerminalStatus(current.status) && !current.awaitingDownload)) return stop(requestId);
+      const active = () => timers.get(requestId) === timer && provider.getEntries().includes(current);
+      busy = true;
+      try {
+        const endpoint = resolveConfig().endpoints.find((e) => e.name === current.backend);
+        if (!endpoint) {
+          stop(requestId);
+          return;
+        }
+        const patch = await readStatus(() => pollEntry(current, endpoint), active);
+        if (!active()) return;
+        const stillShown = provider.updateEntry(requestId, patch);
+        if (!stillShown || (patch.status && isTerminalStatus(patch.status) && !patch.awaitingDownload)) {
+          stop(requestId);
+        }
+      } catch (error) {
+        if (!active()) return;
+        stop(requestId);
+        provider.updateEntry(requestId, {
+          status: statusFailure(error), stale: true, awaitingDownload: false,
+        });
+      } finally {
+        busy = false;
+      }
+    }, LIVE_POLL_INTERVAL_MS);
+    timers.set(requestId, timer);
+  };
+
+  const resume = () => {
+    for (const entry of provider.getEntries()) {
+      if (expanded.has(entry.requestId)) start(entry);
+    }
+  };
   context.subscriptions.push(
     treeView.onDidExpandElement(({ element }) => {
-      if (!(element instanceof RequestItem) || element.entry.stale || (isTerminalStatus(element.entry.status) && !element.entry.awaitingDownload)) {
-        return;
-      }
-      const requestId = element.entry.requestId;
-      const backendName = element.entry.backend;
-      if (timers.has(requestId) || !backendName) {
-        return;
-      }
-      let busy = false;
-      const timer = setInterval(async () => {
-        if (busy) return;
-        const current = provider.getEntries().find(e => e.requestId === requestId);
-        if (!current || current.stale) return stop(requestId);
-        const active = () => timers.get(requestId) === timer && provider.getEntries().includes(current);
-        busy = true;
-        try {
-          const endpoint = resolveConfig().endpoints.find((e) => e.name === backendName);
-          if (!endpoint) {
-            stop(requestId);
-            return;
-          }
-          const patch = await readStatus(() => pollEntry(current, endpoint), active);
-          if (!active()) return;
-          const stillShown = provider.updateEntry(requestId, patch);
-          if (!stillShown || (patch.status && isTerminalStatus(patch.status) && !patch.awaitingDownload)) {
-            stop(requestId);
-          }
-        } catch (error) {
-          if (!active()) return;
-          stop(requestId);
-          provider.updateEntry(requestId, {
-            status: statusFailure(error), stale: true, awaitingDownload: false,
-          });
-        } finally {
-          busy = false;
-        }
-      }, LIVE_POLL_INTERVAL_MS);
-      timers.set(requestId, timer);
-    })
+      if (!(element instanceof RequestItem)) return;
+      expanded.add(element.entry.requestId);
+      start(element.entry);
+    }),
+    provider.onDidChangeTreeData(resume),
+    provider.onDidLoad(resume)
   );
 
   context.subscriptions.push(
     treeView.onDidCollapseElement(({ element }) => {
       if (element instanceof RequestItem) {
+        expanded.delete(element.entry.requestId);
         stop(element.entry.requestId);
       }
     })
@@ -387,11 +398,12 @@ const pollDashboardEntry: PollFn = async (entry, endpoint) => {
  *  downloadedFiles), which a plain status call alone wouldn't move. */
 const pollCacheEntry: PollFn = async (entry, endpoint) => {
   const status = await getServiceXApi(endpoint).getTransformStatus(entry.requestId);
+  if (entry.cacheRoot && entry.cacheRoot !== resolveCachePath()) throw new Error('Cache changed. Refresh required.');
   const local = status.status === 'Complete'
     ? readCacheRecords(resolveConfig().cachePath).records.find(r =>
         r.request_id === entry.requestId && r.status !== 'SUBMITTED')
     : undefined;
-  const dir = typeof local?.data_dir === 'string' ? local.data_dir : entry.dataDir;
+  const dir = typeof local?.data_dir === 'string' && path.isAbsolute(local.data_dir) ? local.data_dir : entry.dataDir;
   return {
     status: status.status,
     submitTime: status.submitTime,
@@ -403,6 +415,15 @@ const pollCacheEntry: PollFn = async (entry, endpoint) => {
   };
 };
 
+function cleanupSummary(entries: CacheEntry[]): string {
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    const kind = entry.status === 'Complete' ? 'older completed' : entry.status;
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  }
+  return Array.from(counts, ([kind, count]) => `${count} ${kind}`).join(', ');
+}
+
 export function activate(context: vscode.ExtensionContext) {
   const cacheTreeProvider = new CacheTreeProvider();
   const treeView = vscode.window.createTreeView('servicexCacheView', {
@@ -412,32 +433,74 @@ export function activate(context: vscode.ExtensionContext) {
   vscode.commands.executeCommand('setContext', 'servicex.groupingEnabled', true);
   registerLivePolling(context, treeView, cacheTreeProvider, pollCacheEntry);
 
-  /** Shows the number of cached transform requests and their total size on
-   *  disk, as a badge next to the view title - always visible, independent
-   *  of whatever filter is active. Recomputed straight from disk (not the
-   *  provider's fetched entries) so it stays accurate after a delete even
-   *  when the tree hasn't been re-fetched yet. */
-  let badgeVersion = 0;
-  const updateCacheSizeLabel = async () => {
-    const version = ++badgeVersion;
-    try {
-      const cachePath = resolveConfig().cachePath;
-      const count = listCacheDirectories(cachePath).length;
-      const stats = await scanDirectory(cachePath);
-      if (version !== badgeVersion) return;
-      treeView.description = `${count} request${count === 1 ? '' : 's'} · ${formatBytes(stats.sizeBytes)}`;
-    } catch {
-      treeView.description = undefined;
-    }
+  // Derive totals from the same unfiltered snapshot as the tree. This also
+  // updates on poll ticks without starting a second recursive disk walk.
+  const updateCacheSizeLabel = () => {
+    const entries = cacheTreeProvider.getEntries();
+    const size = entries.reduce((sum, entry) => sum + entry.sizeBytes, 0);
+    treeView.description = `${entries.length} request${entries.length === 1 ? '' : 's'} · ${formatBytes(size)}`;
   };
-  updateCacheSizeLabel();
+  context.subscriptions.push(cacheTreeProvider.onDidChangeTreeData(updateCacheSizeLabel),
+    cacheTreeProvider.onDidLoad(updateCacheSizeLabel));
+  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(event => {
+    if (event.affectsConfiguration('servicex.configPath') || event.affectsConfiguration('servicex.backend')) {
+      cacheTreeProvider.refresh();
+      dashboardTreeProvider.refresh();
+    }
+  }));
+
+  function checkedRoot(entries: CacheEntry[]): string | undefined {
+    const root = resolveCachePath();
+    if (entries.some(entry => entry.cacheRoot && entry.cacheRoot !== root)) {
+      cacheTreeProvider.refresh();
+      vscode.window.showWarningMessage('The cache location changed. Review the refreshed requests and try again.');
+      return;
+    }
+    return root;
+  }
+
+  let deleting = false;
+  async function remove(entries: CacheEntry[], message: string, action: string, single = false) {
+    if (deleting || !entries.length) return;
+    deleting = true;
+    let started = false;
+    try {
+      const root = checkedRoot(entries);
+      if (!root) return;
+      await validateDatabase(root);
+      const preserve = `${action} and Keep Labels`;
+      const choice = await vscode.window.showWarningMessage(
+        message, { modal: true, detail: `Cache folder: ${root}` }, action, preserve
+      );
+      if ((choice !== action && choice !== preserve) || checkedRoot(entries) !== root) return;
+      started = true;
+      const ids = entries.map(entry => entry.requestId);
+      const result = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: 'Removing cached requests' },
+        progress => deleteCacheRecords(root, ids, choice === preserve,
+          id => progress.report({ message: id, increment: 100 / ids.length }))
+      );
+      if (result.failed.length) {
+        vscode.window.showWarningMessage(`Removed ${result.removed}. Could not safely remove ${result.failed.join(', ')}.`);
+      } else if (single) {
+        vscode.window.showInformationMessage(result.removed
+          ? `Deleted cached files for ${ids[0]}.` : `No cached files found for ${ids[0]}.`);
+      } else {
+        vscode.window.showInformationMessage(`${action === 'Clean' ? 'Cleaned' : 'Deleted'} ${result.removed} cached request(s).`);
+      }
+    } catch (error) {
+      vscode.window.showErrorMessage(`Cache operation stopped. ${(error as Error).message}`);
+    } finally {
+      deleting = false;
+      if (started) cacheTreeProvider.refresh();
+    }
+  }
 
   const updateFilterMessage = makeUpdateFilterMessage(cacheTreeProvider, treeView);
 
   context.subscriptions.push(
     vscode.commands.registerCommand('servicex.refreshCache', () => {
       cacheTreeProvider.refresh();
-      updateCacheSizeLabel();
     })
   );
 
@@ -457,31 +520,12 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('servicex.deleteAllCache', async () => {
       await cacheTreeProvider.ensureLoaded();
       const entries = cacheTreeProvider.getEntries();
-      if (entries.length === 0) {
+      if (!entries.length) {
         vscode.window.showInformationMessage('The ServiceX cache is already empty.');
         return;
       }
-      const totalSize = entries.reduce((sum, e) => sum + e.sizeBytes, 0);
-      const confirm = await vscode.window.showWarningMessage(
-        `Delete ALL ${entries.length} cached request(s)` +
-          (totalSize > 0 ? `, freeing ${formatBytes(totalSize)}` : '') +
-          '? This cannot be undone.',
-        { modal: true },
-        'Delete All'
-      );
-      if (confirm !== 'Delete All') {
-        return;
-      }
-      const cachePath = resolveCachePath();
-      let count = 0;
-      for (const entry of entries) {
-        if (deleteCacheRecord(cachePath, entry.requestId)) {
-          count++;
-        }
-      }
-      vscode.window.showInformationMessage(`Deleted ${count} cached request(s).`);
-      cacheTreeProvider.refresh();
-      updateCacheSizeLabel();
+      const total = entries.reduce((sum, entry) => sum + entry.sizeBytes, 0);
+      await remove(entries, `Delete ALL ${entries.length} cached request(s), freeing ${formatBytes(total)}? This cannot be undone.`, 'Delete All');
     })
   );
 
@@ -493,33 +537,12 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand('servicex.cleanAllGroups', async () => {
       await cacheTreeProvider.ensureLoaded();
-      const toDelete = groupByTitle(cacheTreeProvider.getEntries()).flatMap((g) => computeCleanPlan(g.entries));
-      if (toDelete.length === 0) {
+      const plan = groupByTitle(cacheTreeProvider.getEntries()).flatMap(g => computeCleanPlan(g.entries));
+      if (!plan.length) {
         vscode.window.showInformationMessage('Nothing to clean - every group is already tidy.');
         return;
       }
-      const totalSize = toDelete.reduce((sum, e) => sum + e.sizeBytes, 0);
-      const confirm = await vscode.window.showWarningMessage(
-        `Clean ${toDelete.length} cached request(s) across all groups` +
-          (totalSize > 0 ? `, freeing ${formatBytes(totalSize)}` : '') +
-          ' (older completed runs plus any cancelled or failed ones), keeping each title\'s most recent ' +
-          'completed request?',
-        { modal: true },
-        'Clean'
-      );
-      if (confirm !== 'Clean') {
-        return;
-      }
-      const cachePath = resolveCachePath();
-      let count = 0;
-      for (const entry of toDelete) {
-        if (deleteCacheRecord(cachePath, entry.requestId)) {
-          count++;
-        }
-      }
-      vscode.window.showInformationMessage(`Cleaned ${count} cached request(s).`);
-      cacheTreeProvider.refresh();
-      updateCacheSizeLabel();
+      await remove(plan, `Clean ${plan.length} cached request(s) across all groups (${cleanupSummary(plan)})?`, 'Clean');
     })
   );
 
@@ -581,7 +604,7 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('servicex.openDashboardSortMenu', () => showSortMenu(dashboardTreeProvider))
+    vscode.commands.registerCommand('servicex.openDashboardSortMenu', () => showSortMenu(dashboardTreeProvider, true))
   );
 
   const setDashboardGrouping = makeSetGrouping(dashboardTreeProvider, 'servicex.dashboardGroupingEnabled');
@@ -594,7 +617,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('servicex.cancelTransform', async (item: RequestItem) => {
-      if (!item) {
+      if (!item || item.entry.stale || isTerminalStatus(item.entry.status)) {
         return;
       }
       const confirm = await vscode.window.showWarningMessage(
@@ -622,25 +645,8 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('servicex.deleteFromCache', async (item: RequestItem) => {
-      if (!item) {
-        return;
-      }
-      const confirm = await vscode.window.showWarningMessage(
-        `Delete cached files for '${item.entry.title}' (${item.entry.requestId})?`,
-        { modal: true },
-        'Delete'
-      );
-      if (confirm !== 'Delete') {
-        return;
-      }
-      const deleted = deleteCacheRecord(resolveCachePath(), item.entry.requestId);
-      vscode.window.showInformationMessage(
-        deleted
-          ? `Deleted cached files for ${item.entry.requestId}.`
-          : `No cached files found for ${item.entry.requestId}.`
-      );
-      cacheTreeProvider.refresh();
-      updateCacheSizeLabel();
+      if (!item) return;
+      await remove([item.entry], `Delete cached files for '${item.entry.title}' (${item.entry.requestId})?`, 'Delete', true);
     })
   );
 
@@ -667,7 +673,9 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
       const label = input.trim() || undefined;
-      setLabel(resolveCachePath(), item.entry.requestId, label);
+      const root = checkedRoot([item.entry]);
+      if (!root) return;
+      setLabel(root, item.entry.requestId, label);
       cacheTreeProvider.updateEntry(item.entry.requestId, { label });
       vscode.window.setStatusBarMessage(
         label ? `Label set for ${item.entry.requestId}` : `Label cleared for ${item.entry.requestId}`,
@@ -690,26 +698,9 @@ export function activate(context: vscode.ExtensionContext) {
         ? ' A filter is currently active - Clean will still remove matching requests for ' +
           "this title even if they aren't shown in the tree right now."
         : '';
-      const confirm = await vscode.window.showWarningMessage(
-        `Delete ${toDelete.length} cached request(s) for '${item.title}' ` +
-          `(older completed runs and any cancelled runs), keeping the most recent completed one?` +
-          filterWarning,
-        { modal: true },
-        'Delete'
-      );
-      if (confirm !== 'Delete') {
-        return;
-      }
-      const cachePath = resolveCachePath();
-      let count = 0;
-      for (const e of toDelete) {
-        if (deleteCacheRecord(cachePath, e.requestId)) {
-          count++;
-        }
-      }
-      vscode.window.showInformationMessage(`Deleted ${count} cached request(s) for '${item.title}'.`);
-      cacheTreeProvider.refresh();
-      updateCacheSizeLabel();
+      await remove(toDelete,
+        `Delete ${toDelete.length} cached request(s) for '${item.title}' (${cleanupSummary(toDelete)})?` + filterWarning,
+        'Delete');
     })
   );
 
@@ -723,28 +714,17 @@ export function activate(context: vscode.ExtensionContext) {
     })
   );
 
-  /**
-   * Prefers what's actually on disk under dataDir over the cache record's
-   * file_list - the same precedent buildRequestDetails already follows for
-   * the downloaded-files count (cacheTreeProvider.ts). file_list is only
-   * ever written once a download fully finishes, so it's empty or absent
-   * for a still-running, cancelled, or record-less request even when files
-   * have genuinely been downloaded - which is exactly why those rows can
-   * show real files yet this command found nothing to copy. Falls back to
-   * file_list when dataDir has nothing, so this is never worse than before.
-   *
-   * Copies the result as `{'Title': ['file1', ...]}` - exactly what
-   * printing this one sample's entry from a `deliver()` result would show
-   * (see pythonFileListLiteral) - so it can be pasted straight into a
-   * script in place of calling deliver() again.
-   */
+  // Use the same eligibility rules as progress. Never substitute missing
+  // paths from the manifest when a known directory is empty or offline.
   context.subscriptions.push(
     vscode.commands.registerCommand('servicex.copyFileList', async (item: RequestItem) => {
       if (!item) {
         return;
       }
-      const diskFiles = item.entry.dataDir ? listFiles(item.entry.dataDir) : [];
-      const fileList = diskFiles.length ? diskFiles : item.entry.fileList ?? [];
+      const { dataDir, fileList: manifest } = item.entry;
+      const fileList = dataDir
+        ? outputPaths(dataDir, (await scanDirectory(dataDir)).files, manifest).sort()
+        : manifest ?? [];
       if (fileList.length === 0) {
         vscode.window.showInformationMessage(
           `No downloaded files to copy for ${item.entry.requestId}.`
@@ -860,29 +840,9 @@ export function activate(context: vscode.ExtensionContext) {
         ? ' A filter is currently active - this will still remove every request for ' +
           "this title, including ones that aren't shown right now."
         : '';
-      const confirm = await vscode.window.showWarningMessage(
-        `Delete ALL ${item.allEntries.length} cached request(s) for '${item.title}'? This cannot be undone.` +
-          filterWarning,
-        { modal: true },
-        'Delete All'
-      );
-      if (confirm !== 'Delete All') {
-        return;
-      }
-      // Driven by the group's own entries rather than a db.json title
-      // lookup: a cancelled request has no db.json record at all (only a
-      // directory on disk), so a record-based lookup silently skipped it -
-      // and skipped the whole group when db.json had no records to match.
-      const cachePath = resolveCachePath();
-      let count = 0;
-      for (const entry of item.allEntries) {
-        if (deleteCacheRecord(cachePath, entry.requestId)) {
-          count++;
-        }
-      }
-      vscode.window.showInformationMessage(`Deleted ${count} cached request(s) for '${item.title}'.`);
-      cacheTreeProvider.refresh();
-      updateCacheSizeLabel();
+      await remove(item.allEntries,
+        `Delete ALL ${item.allEntries.length} cached request(s) for '${item.title}'? This cannot be undone.` + filterWarning,
+        'Delete All');
     })
   );
 }

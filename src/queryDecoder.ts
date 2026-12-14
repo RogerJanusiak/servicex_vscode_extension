@@ -69,9 +69,10 @@ export function decodeSelection(selection: string): DecodedSelection | undefined
   switch (classifySelection(trimmed)) {
     case 'json': {
       try {
+        JSON.parse(trimmed); // Validate without converting numeric tokens for display.
         return {
           kind: 'json',
-          body: JSON.stringify(JSON.parse(trimmed), null, 2),
+          body: trimmed,
           language: 'jsonc',
         };
       } catch {

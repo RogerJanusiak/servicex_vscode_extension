@@ -8,6 +8,7 @@ import {
   completedRecords,
   submittedRecords,
   scanDirectory,
+  outputPaths,
   listCacheDirectories,
   readLabels,
   CacheDbRecord,
@@ -50,6 +51,9 @@ export function clearServiceXApiCache(): void {
 }
 
 export interface CacheEntry {
+  cacheRoot?: string;
+  localWarning?: string;
+  checking?: boolean;
   requestId: string;
   title: string;
   status: string;
@@ -296,22 +300,19 @@ function progressBarLabel(completed: number, total: number, noun = 'files', widt
 }
 
 /**
- * Decide which cached requests in a title group should be removed by
- * "Clean": every Cancelled or Failed request (regardless of age), plus every
- * Complete request except the most recently submitted one.
- *
- * Deliberately based on the group's already-fetched CacheEntry[] (backend
- * status) rather than the local db.json's status field - a request can sit
- * cached locally as "SUBMITTED" indefinitely if nothing ever polled it again
- * after it finished (or failed) server-side, so the local status alone
- * can't be trusted to identify these.
+ * Only a usable completed run can replace a previous local copy. Keep
+ * partial and unavailable downloads. Terminal failures are a separate
+ * explicit part of the plan shown in the confirmation dialog.
  */
 export function computeCleanPlan(entries: CacheEntry[]): CacheEntry[] {
-  const complete = entries.filter((e) => e.status === 'Complete');
+  const complete = entries.filter(e =>
+    e.status === 'Complete' && !e.awaitingDownload && !e.localWarning && !e.stale && !e.filesFailed &&
+    e.filesCompleted > 0 && (e.downloadedFiles === undefined || e.downloadedFiles >= e.filesCompleted)
+  );
   complete.sort((a, b) => (b.submitTime?.getTime() ?? 0) - (a.submitTime?.getTime() ?? 0));
   const staleComplete = complete.slice(1);
 
-  const cancelledOrFailed = entries.filter((e) => e.status === 'Canceled' || e.status === 'Fatal');
+  const cancelledOrFailed = entries.filter((e) => !e.stale && ['Canceled', 'Fatal', 'Bad Dataset'].includes(e.status));
 
   return [...staleComplete, ...cancelledOrFailed];
 }
@@ -342,6 +343,7 @@ function isAwaitingDownload(entry: CacheEntry): boolean {
 }
 
 function displayStatus(entry: CacheEntry): string {
+  if (entry.status === 'Complete' && entry.filesFailed > 0) return 'Complete with failures';
   if (isAwaitingDownload(entry)) {
     return (entry.downloadedFiles ?? 0) > 0 ? 'Downloading' : 'Waiting for Download';
   }
@@ -366,6 +368,7 @@ export class RequestItem extends vscode.TreeItem {
       ...(entry.label ? [`Label: ${entry.label}`] : []),
       `Request ID: ${entry.requestId}`,
       `Status: ${displayStatus(entry)}`,
+      ...(entry.localWarning ? [entry.localWarning] : []),
       `Submitted: ${formatDateTime(entry.submitTime)}`,
       `Finished: ${formatDateTime(entry.finishTime)}`,
       `Files Complete: ${entry.filesCompleted}`,
@@ -375,7 +378,7 @@ export class RequestItem extends vscode.TreeItem {
       ...((entry.downloadedFiles ?? entry.fileList?.length) ? [`Downloaded files: ${entry.downloadedFiles ?? entry.fileList?.length}`] : []),
       ...(entry.sizeBytes > 0 ? [`Size on disk: ${formatBytes(entry.sizeBytes)}`] : []),
     ].join('\n');
-    if (entry.stale) {
+    if (entry.stale || entry.localWarning) {
       this.iconPath = new vscode.ThemeIcon('warning');
     }
     this.contextValue = options?.contextValue ?? 'servicexCacheRequest';
@@ -406,7 +409,9 @@ export function buildRequestDetails(entry: CacheEntry): RequestDetailItem[] {
       `Files: Complete ${entry.filesCompleted} · Failed ${entry.filesFailed} · Total ${entry.files}`
     ),
   ];
-  if (!isTerminalStatus(entry.status) || isAwaitingDownload(entry)) {
+  if (entry.localWarning) details.push(new RequestDetailItem(entry.localWarning));
+  if (entry.stale) details.push(new RequestDetailItem('Status unavailable. Refresh to check again.'));
+  if (!entry.stale && (!isTerminalStatus(entry.status) || isAwaitingDownload(entry))) {
     // Only successfully transformed files are available to download.
     // The dashboard tracks transformation progress across all inputs.
     if (entry.downloadedFiles !== undefined) {
@@ -465,7 +470,7 @@ export interface FetchResult {
  * how entries are fetched and which context-menu actions make sense for them.
  */
 export interface CacheTreeSource {
-  fetchEntries: () => Promise<FetchResult>;
+  fetchEntries: (active?: () => boolean, publish?: (entries: CacheEntry[]) => void) => Promise<FetchResult>;
   /** contextValue stamped on every RequestItem this source produces - selects
    *  which per-request context-menu commands package.json shows for it. */
   itemContextValue: string;
@@ -494,7 +499,7 @@ export interface CacheTreeSource {
    * Fetches one entry's current output size in bytes, on demand - called
    * only when that entry's own row is expanded (never eagerly for a whole
    * list), since it costs a real network call the cache panel's local
-   * directorySize() doesn't. Resolves undefined when the size genuinely
+   * scan doesn't. Resolves undefined when the size genuinely
    * isn't available (backend lacks the capability, or the fetch failed) so
    * the caller can just omit the row rather than surfacing an error for
    * something that isn't the entry's fault. Unset for sources that have no
@@ -504,15 +509,21 @@ export interface CacheTreeSource {
 }
 
 export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
-  private readonly _onDidChangeTreeData = new vscode.EventEmitter<void>();
+  private readonly _onDidChangeTreeData = new vscode.EventEmitter<CacheNode | undefined | void>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
+  private readonly initialLoad = new vscode.EventEmitter<void>();
+  readonly onDidLoad = this.initialLoad.event;
   private rootNodes: CacheNode[] = [];
   private rawEntries: CacheEntry[] = [];
   private backendStatuses: BackendStatus[] = [];
   private loaded = false;
   private generation = 0;
   private pending?: Promise<void>;
+  private loading?: Promise<void>;
+  private loadError?: MessageItem;
+  private sizeRequests = new WeakMap<CacheEntry, Promise<number | undefined>>();
+  private lateSizes = new WeakMap<CacheEntry, number>();
 
   private statusFilter?: Set<string>;
   private backendFilter?: Set<string>;
@@ -529,6 +540,11 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
 
   refresh(): void {
     this.generation++;
+    this.loading = undefined;
+    this.loadError = undefined;
+    this.rawEntries = [];
+    this.rootNodes = [];
+    this.backendStatuses = [];
     this.pending = undefined;
     this.loaded = false;
     this._onDidChangeTreeData.fire();
@@ -685,7 +701,7 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
    *  progress (if the source defines one), otherwise its plain
    *  `itemContextValue`. */
   private requestContextValue(entry: CacheEntry): string {
-    if (this.source.runningItemContextValue && !isTerminalStatus(entry.status)) {
+    if (this.source.runningItemContextValue && !entry.stale && !isTerminalStatus(entry.status)) {
       return this.source.runningItemContextValue;
     }
     return this.source.itemContextValue;
@@ -736,6 +752,73 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
     return element;
   }
 
+  private async load(generation: number): Promise<void> {
+    const active = () => generation === this.generation;
+    const fail = (error: unknown) => {
+      if (!active()) return;
+      this.rawEntries = [];
+      this.backendStatuses = [];
+      this.rootNodes = [];
+      this.loadError = new MessageItem(`Error: ${(error as Error).message}`, 'error');
+      this.loaded = true;
+    };
+    // Patch only unresolved previews. Preserve label edits and poll updates
+    // that happened after the initial snapshot.
+    const publish = (entries: CacheEntry[]) => {
+      if (!active() || !this.loaded) return;
+      const updates = new Map(entries.map(entry => [entry.requestId, entry]));
+      this.rawEntries = this.rawEntries.map(row => {
+        const update = row.checking && updates.get(row.requestId);
+        return update ? { ...update, label: row.label } : row;
+      });
+      this.rebuildTree();
+      this._onDidChangeTreeData.fire();
+    };
+    try {
+      const result = await this.source.fetchEntries(active, publish);
+      if (!active()) return;
+      this.rawEntries = result.entries;
+      this.backendStatuses = result.backends ?? [];
+      this.rebuildTree();
+      this.loaded = true;
+      this.initialLoad.fire();
+      if (result.pending) {
+        this.pending = result.pending.then(publish).catch(error => {
+          fail(error);
+          if (active()) this._onDidChangeTreeData.fire();
+        });
+      }
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  // A slow optional size lookup must not delay the other details. Consume
+  // a late result on the targeted redraw without starting a refresh loop.
+  private async optionalSize(item: RequestItem, entry: CacheEntry): Promise<number | undefined> {
+    if (!this.source.fetchTransformSize || entry.stale) return;
+    const ready = this.lateSizes.get(entry);
+    if (ready !== undefined) {
+      this.lateSizes.delete(entry);
+      return ready;
+    }
+    if (this.sizeRequests.has(entry)) return;
+    const request = this.source.fetchTransformSize(entry).catch(() => undefined);
+    this.sizeRequests.set(entry, request);
+    let deferred = false;
+    const result = request.then(size => {
+      this.sizeRequests.delete(entry);
+      if (deferred && size !== undefined && this.rawEntries.includes(entry)) {
+        this.lateSizes.set(entry, size);
+        this._onDidChangeTreeData.fire(item);
+      }
+      return size;
+    });
+    return Promise.race([result, new Promise<undefined>(resolve => {
+      setTimeout(() => { deferred = true; resolve(undefined); }, 0);
+    })]);
+  }
+
   async getChildren(element?: CacheNode): Promise<CacheNode[]> {
     if (element instanceof BackendGroupItem) {
       if (element.error) {
@@ -758,7 +841,7 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
       // size, file counts) at whatever was true when it was first expanded.
       const current = this.rawEntries.find((e) => e.requestId === element.entry.requestId) ?? element.entry;
       const details = buildRequestDetails(current);
-      const sizeBytes = await this.source.fetchTransformSize?.(current);
+      const sizeBytes = await this.optionalSize(element, current);
       if (sizeBytes !== undefined) {
         details.push(new RequestDetailItem(`Size: ${formatBytes(sizeBytes)}`));
       }
@@ -768,35 +851,11 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
       return [];
     }
 
-    if (!this.loaded) {
-      const generation = this.generation;
-      try {
-        const result = await this.source.fetchEntries();
-        if (generation !== this.generation) return this.getChildren();
-        if (result.pending) {
-          this.pending = result.pending.then(entries => {
-            if (generation !== this.generation) return;
-            this.rawEntries = entries;
-            this.rebuildTree();
-            this._onDidChangeTreeData.fire();
-          }).catch(error => {
-            if (generation !== this.generation) return;
-            this.rootNodes = [new MessageItem(String(error), 'error')];
-            this.rawEntries = [];
-            this._onDidChangeTreeData.fire();
-          });
-        }
-        this.rawEntries = result.entries;
-        this.backendStatuses = result.backends ?? [];
-        this.rebuildTree();
-      } catch (e) {
-        this.rawEntries = [];
-        this.backendStatuses = [];
-        this.loaded = true;
-        return [new MessageItem(`Error: ${(e as Error).message}`, 'error')];
-      }
-      this.loaded = true;
+    while (!this.loaded) {
+      this.loading ??= this.load(this.generation);
+      await this.loading;
     }
+    if (this.loadError) return [this.loadError];
 
     if (this.backendStatuses.length === 1 && this.backendStatuses[0].error) {
       return [new MessageItem(statusFailure(new Error(this.backendStatuses[0].error)), 'error')];
@@ -825,7 +884,9 @@ export const DEFAULT_CACHE_SOURCE: CacheTreeSource = {
   noMatchMessage: 'No cached requests match the current filters.',
 };
 
-async function fetchCacheEntries(): Promise<FetchResult> {
+async function fetchCacheEntries(
+  active = () => true, publish?: (entries: CacheEntry[]) => void
+): Promise<FetchResult> {
   const settings = vscode.workspace.getConfiguration('servicex');
   const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const config = loadConfig(settings.get<string>('configPath') || undefined, workspaceFolder);
@@ -840,7 +901,7 @@ async function fetchCacheEntries(): Promise<FetchResult> {
     vscode.window.showWarningMessage(
       `ServiceX: ${corrupted} ${corrupted === 1 ? 'entry' : 'entries'} in the local cache database ` +
         `(db.json) could not be read and ${corrupted === 1 ? 'was' : 'were'} skipped. The rest of the ` +
-        'cache loaded normally.'
+        'cache is read-only until you back up and repair db.json.'
     );
   }
   const localByRequestId = new Map<string, CacheDbRecord>();
@@ -849,8 +910,7 @@ async function fetchCacheEntries(): Promise<FetchResult> {
       localByRequestId.set(r.request_id, r);
     }
   }
-  // Every directory the client has created, not just the ones db.json still
-  // knows about: a cancelled or failed transform leaves its download
+  // Include UUID directories that db.json no longer knows about. For example, a cancelled or failed transform leaves its download
   // directory behind with no record at all, and listing those is the only
   // way they can be seen (and deleted) rather than silently taking up disk
   // forever. Each directory is named for its request id, so the backend can
@@ -865,11 +925,29 @@ async function fetchCacheEntries(): Promise<FetchResult> {
   const labels = readLabels(config.cachePath);
   const requests = Array.from(localByRequestId.entries());
   const resolved = new Map<string, CacheEntry>();
-  const pending = Promise.all(requests.map(async ([id, local]) => {
-    const entry = await fetchOneEntry(namedApis, id, local, config.cachePath, labels[id]);
-    resolved.set(id, entry);
-    return entry;
-  }));
+  let next = 0;
+  let previewShown = false;
+  let flush: ReturnType<typeof setTimeout> | undefined;
+  const batch: CacheEntry[] = [];
+  async function worker() {
+    while (active() && next < requests.length) {
+      const [id, local] = requests[next++];
+      const entry = await fetchOneEntry(namedApis, id, local, config.cachePath, labels[id], active);
+      if (!active() || !entry) return;
+      entry.cacheRoot = config.cachePath;
+      resolved.set(id, entry);
+      if (previewShown) {
+        batch.push(entry);
+        flush ??= setTimeout(() => {
+          flush = undefined;
+          if (active()) publish?.(batch.splice(0));
+        }, 50);
+      }
+    }
+  }
+  const pending = Promise.all(Array.from({ length: Math.min(8, requests.length) }, worker))
+    .then(() => requests.flatMap(([id]) => resolved.get(id) ?? []))
+    .finally(() => clearTimeout(flush));
 
   // Avoid flicker for fast loads, but never hold the whole view behind
   // the slowest remote request. Keep unresolved rows out of cleanup plans.
@@ -879,10 +957,11 @@ async function fetchCacheEntries(): Promise<FetchResult> {
   });
   const entries = await Promise.race([pending, preview]).finally(() => clearTimeout(timer));
   if (entries) return { entries };
+  previewShown = true;
   return {
     pending,
     entries: requests.map(([id, local]) => resolved.get(id) ?? {
-      requestId: id, title: local.title || id, status: 'Checking status…',
+      checking: true, cacheRoot: config.cachePath, requestId: id, title: local.title || id, status: 'Checking status…',
       submitTime: local.submit_time ? new Date(local.submit_time) : undefined,
       files: 0, filesCompleted: 0, filesFailed: 0, sizeBytes: 0, stale: false,
       dataDir: localDataDir(local, config.cachePath, id),
@@ -970,7 +1049,7 @@ function mostRecentFirst(statuses: TransformStatus[]): TransformStatus[] {
   return [...statuses].sort((a, b) => (b.submitTime?.getTime() ?? 0) - (a.submitTime?.getTime() ?? 0));
 }
 
-async function fetchDashboardEntries(): Promise<FetchResult> {
+async function fetchDashboardEntries(active = () => true): Promise<FetchResult> {
   const settings = vscode.workspace.getConfiguration('servicex');
   const workspaceFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   const config = loadConfig(settings.get<string>('configPath') || undefined, workspaceFolder);
@@ -978,7 +1057,7 @@ async function fetchDashboardEntries(): Promise<FetchResult> {
   const results = await Promise.all(
     config.endpoints.map(async (e) => {
       try {
-        const statuses = await readStatus(() => getServiceXApi(e).getAllTransforms());
+        const statuses = await readStatus(() => getServiceXApi(e).getAllTransforms(), active);
         return {
           name: e.name,
           statuses: mostRecentFirst(statuses).slice(0, DASHBOARD_ENTRIES_PER_BACKEND_LIMIT),
@@ -991,7 +1070,7 @@ async function fetchDashboardEntries(): Promise<FetchResult> {
   );
 
   const failed = results.filter((r) => r.error);
-  if (failed.length > 0) {
+  if (active() && failed.length > 0) {
     vscode.window.showWarningMessage(
       `ServiceX: couldn't load dashboard transforms from ${failed.map((f) => f.name).join(', ')}: ` +
         failed.map((f) => f.error!.message).join('; ')
@@ -1027,7 +1106,6 @@ function localFileList(local: CacheDbRecord): string[] | undefined {
   return Array.isArray(local.file_list) ? (local.file_list as string[]) : undefined;
 }
 
-/** The local directory holding a request's downloaded files - undefined for a SUBMITTED record. */
 /**
  * Where a request's downloaded files live. The servicex Python client only
  * writes `data_dir` into its db.json record once the whole download has
@@ -1040,7 +1118,7 @@ function localFileList(local: CacheDbRecord): string[] | undefined {
  * finishes.
  */
 function localDataDir(local: CacheDbRecord, cachePath?: string, requestId?: string): string | undefined {
-  if (typeof local.data_dir === 'string') {
+  if (typeof local.data_dir === 'string' && path.isAbsolute(local.data_dir)) {
     return local.data_dir;
   }
   return cachePath && requestId ? path.join(cachePath, requestId) : undefined;
@@ -1054,15 +1132,22 @@ export async function downloadProgress(
   local: CacheDbRecord, dataDir: string | undefined,
   remote: Pick<CacheEntry, 'status' | 'files' | 'filesCompleted' | 'filesFailed'>
 ) {
-  const stats = dataDir ? await scanDirectory(dataDir) : { sizeBytes: 0, fileCount: 0 };
+  const stats = dataDir ? await scanDirectory(dataDir) : undefined;
   const fileList = localFileList(local);
   const expected = remote.filesCompleted;
-  const count = fileList?.length ? new Set(fileList).size : stats.fileCount;
+  const count = stats && dataDir ? outputPaths(dataDir, stats.files, fileList).length : 0;
   const downloadedFiles = Math.min(count, expected);
+  const urlsOnly = !fileList?.length && Array.isArray(local.signed_url_list) && local.signed_url_list.length > 0;
+  const finalized = !!fileList?.length || typeof local.data_dir === 'string';
+  const awaitingDownload = remote.status === 'Complete' && !remote.filesFailed &&
+    !finalized && !urlsOnly && downloadedFiles < expected;
+  let localWarning: string | undefined;
+  if (urlsOnly) localWarning = 'Signed URLs only. No local download requested.';
+  else if (finalized && stats?.unavailable) localWarning = 'Download directory unavailable. Check storage access.';
+  else if (finalized && downloadedFiles < expected) localWarning = `Missing local outputs: ${expected - downloadedFiles}`;
   return {
-    dataDir, fileList, sizeBytes: stats.sizeBytes, downloadedFiles,
-    awaitingDownload: remote.status === 'Complete' && typeof local.data_dir !== 'string'
-      && !fileList?.length && downloadedFiles < expected,
+    dataDir, fileList, sizeBytes: stats?.sizeBytes ?? 0, downloadedFiles,
+    awaitingDownload, localWarning,
   };
 }
 
@@ -1071,13 +1156,16 @@ async function fetchOneEntry(
   requestId: string,
   local: CacheDbRecord,
   cachePath?: string,
-  label?: string
-): Promise<CacheEntry> {
+  label?: string,
+  active = () => true
+): Promise<CacheEntry | undefined> {
   let lastError: unknown;
 
   for (const { name, api } of apis) {
     try {
-      const remote = await readStatus(() => api.getTransformStatus(requestId));
+      if (!active()) break;
+      const remote = await readStatus(() => api.getTransformStatus(requestId), active);
+      if (!active()) return;
 
       return {
         requestId,
@@ -1106,8 +1194,9 @@ async function fetchOneEntry(
     }
   }
 
+  if (!active()) return;
   const dir = localDataDir(local, cachePath, requestId);
-  const stats = dir ? await scanDirectory(dir) : { sizeBytes: 0, fileCount: 0 };
+  const stats = dir ? await scanDirectory(dir) : undefined;
   return {
     requestId,
     title: local.title || 'No Title',
@@ -1122,8 +1211,8 @@ async function fetchOneEntry(
     filesFailed: 0,
     stale: true,
     fileList: localFileList(local),
-    sizeBytes: stats.sizeBytes,
-    downloadedFiles: stats.fileCount,
+    sizeBytes: stats?.sizeBytes ?? 0,
+    downloadedFiles: dir && stats ? outputPaths(dir, stats.files, localFileList(local)).length : 0,
     dataDir: localDataDir(local, cachePath, requestId),
     codegen: localCodegen(local),
     label,

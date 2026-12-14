@@ -192,6 +192,13 @@ suite('config.ts', () => {
     assert.strictEqual(config.cachePath, path.join(os.tmpdir(), 'x'));
   });
 
+  test('resolves relative config and cache paths against the workspace', () => {
+    writeConfig(root, './downloads');
+    const expected = path.join(root, 'downloads');
+    assert.strictEqual(loadConfig('servicex.yaml', root).cachePath, expected);
+    assert.strictEqual(loadConfig(path.join(root, 'servicex.yaml')).cachePath, expected);
+  });
+
   test('selectEndpoint picks the explicitly requested backend', () => {
     writeConfig(root, path.join(root, 'cache'));
     const config = loadConfig(undefined, root);

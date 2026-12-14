@@ -81,7 +81,7 @@ function driveFilterMenu(action: string, subResult?: unknown): void {
 async function captureCleanWarning(group: TitleGroupItem): Promise<string | undefined> {
   let captured: string | undefined;
   stub(vscode.window, 'showInformationMessage', () => Promise.resolve(undefined));
-  stub(cacheDbModule, 'deleteCacheRecord', () => true);
+  stub(cacheDbModule, 'deleteCacheRecords', async () => ({ removed: 1, failed: [] }));
   stub(vscode.window, 'showWarningMessage', async (msg: string) => {
     captured = msg;
     return 'Delete';
@@ -151,10 +151,58 @@ suite('extension.ts - command handlers', () => {
     restoreStubs();
   });
 
+  test('a changed cache root during confirmation blocks a delete', async () => {
+    let root = '/fake/first';
+    stub(configModule, 'loadConfig', () => ({ cachePath: root }));
+    let deleted = false;
+    stub(cacheDbModule, 'deleteCacheRecords', async () => { deleted = true; });
+    let warning = '';
+    stub(vscode.window, 'showWarningMessage', async (message: string) => {
+      warning = message;
+      root = '/fake/second';
+      return 'Delete';
+    });
+    const item = new RequestItem(makeEntry({ cacheRoot: root }));
+    await vscode.commands.executeCommand('servicex.deleteFromCache', item);
+    assert.ok(!deleted);
+    assert.match(warning, /cache location changed/);
+  });
+
+  test('a label edit from an old cache cannot write to the current cache', async () => {
+    stubConfig();
+    stub(vscode.window, 'showInputBox', async () => 'wrong cache');
+    stub(vscode.window, 'showWarningMessage', async () => undefined);
+    let wrote = false;
+    stub(cacheDbModule, 'setLabel', () => { wrote = true; });
+    await vscode.commands.executeCommand('servicex.setLabel', new RequestItem(makeEntry({ cacheRoot: '/old' })));
+    assert.ok(!wrote);
+  });
+
+  test('cleanup names the selected failure types and offers label preservation', async () => {
+    stubConfig();
+    const group = new TitleGroupItem('A', ['Bad Dataset', 'Fatal', 'Canceled'].map(status =>
+      makeEntry({ status, requestId: status })));
+    let prompt = '';
+    let keepLabels = false;
+    stub(vscode.window, 'showWarningMessage', async (message: string, _: unknown, ...choices: string[]) => {
+      prompt = message;
+      return choices.find(choice => choice.includes('Keep Labels'));
+    });
+    stub(vscode.window, 'showInformationMessage', async () => undefined);
+    stub(cacheDbModule, 'deleteCacheRecords', async (_: string, ids: string[], keep: boolean) => {
+      keepLabels = keep;
+      return { removed: ids.length, failed: [] };
+    });
+    await vscode.commands.executeCommand('servicex.cleanGroup', group);
+    assert.ok(keepLabels);
+    for (const status of ['Bad Dataset', 'Fatal', 'Canceled']) assert.ok(prompt.includes(status));
+  });
+
   test('servicex.deleteFromCache does nothing when the user dismisses the confirmation', async () => {
+    stubConfig();
     stub(vscode.window, 'showWarningMessage', async () => undefined);
     let deleteCalled = false;
-    stub(cacheDbModule, 'deleteCacheRecord', () => {
+    stub(cacheDbModule, 'deleteCacheRecords', async () => {
       deleteCalled = true;
       return true;
     });
@@ -169,9 +217,9 @@ suite('extension.ts - command handlers', () => {
     stubConfig();
     stub(vscode.window, 'showWarningMessage', async () => 'Delete');
     let deletedRequestId: string | undefined;
-    stub(cacheDbModule, 'deleteCacheRecord', (_cachePath: string, requestId: string) => {
-      deletedRequestId = requestId;
-      return true;
+    stub(cacheDbModule, 'deleteCacheRecords', async (_cachePath: string, ids: string[]) => {
+      deletedRequestId = ids[0];
+      return { removed: 1, failed: [] };
     });
     let infoMessage: string | undefined;
     stub(vscode.window, 'showInformationMessage', (msg: string) => {
@@ -265,9 +313,9 @@ suite('extension.ts - command handlers', () => {
     stubConfig();
     stub(vscode.window, 'showWarningMessage', async () => 'Delete');
     const deletedIds: string[] = [];
-    stub(cacheDbModule, 'deleteCacheRecord', (_cachePath: string, requestId: string) => {
-      deletedIds.push(requestId);
-      return true;
+    stub(cacheDbModule, 'deleteCacheRecords', async (_cachePath: string, ids: string[]) => {
+      deletedIds.push(...ids);
+      return { removed: ids.length, failed: [] };
     });
     stub(vscode.window, 'showInformationMessage', () => Promise.resolve(undefined));
 
@@ -285,9 +333,9 @@ suite('extension.ts - command handlers', () => {
     stubConfig();
     stub(vscode.window, 'showWarningMessage', async () => 'Delete');
     const deletedIds: string[] = [];
-    stub(cacheDbModule, 'deleteCacheRecord', (_cachePath: string, requestId: string) => {
-      deletedIds.push(requestId);
-      return true;
+    stub(cacheDbModule, 'deleteCacheRecords', async (_cachePath: string, ids: string[]) => {
+      deletedIds.push(...ids);
+      return { removed: ids.length, failed: [] };
     });
     stub(vscode.window, 'showInformationMessage', () => Promise.resolve(undefined));
 
@@ -498,9 +546,9 @@ suite('extension.ts - command handlers', () => {
     stubConfig();
     stub(vscode.window, 'showWarningMessage', async () => 'Delete All');
     const deletedIds: string[] = [];
-    stub(cacheDbModule, 'deleteCacheRecord', (_cachePath: string, requestId: string) => {
-      deletedIds.push(requestId);
-      return true;
+    stub(cacheDbModule, 'deleteCacheRecords', async (_cachePath: string, ids: string[]) => {
+      deletedIds.push(...ids);
+      return { removed: ids.length, failed: [] };
     });
     let infoMessage: string | undefined;
     stub(vscode.window, 'showInformationMessage', (msg: string) => {
@@ -525,9 +573,9 @@ suite('extension.ts - command handlers', () => {
     await loadFakeCache();
     stub(vscode.window, 'showWarningMessage', async () => 'Delete All');
     const deletedIds: string[] = [];
-    stub(cacheDbModule, 'deleteCacheRecord', (_cachePath: string, requestId: string) => {
-      deletedIds.push(requestId);
-      return true;
+    stub(cacheDbModule, 'deleteCacheRecords', async (_cachePath: string, ids: string[]) => {
+      deletedIds.push(...ids);
+      return { removed: ids.length, failed: [] };
     });
     let infoMessage: string | undefined;
     stub(vscode.window, 'showInformationMessage', (msg: string) => {
@@ -545,7 +593,7 @@ suite('extension.ts - command handlers', () => {
     await loadFakeCache();
     stub(vscode.window, 'showWarningMessage', async () => undefined);
     let deleteCalled = false;
-    stub(cacheDbModule, 'deleteCacheRecord', () => {
+    stub(cacheDbModule, 'deleteCacheRecords', async () => {
       deleteCalled = true;
       return true;
     });
@@ -582,36 +630,42 @@ suite('extension.ts - command handlers', () => {
     // Two titles: "Keep" has a newer and an older Complete (older should go,
     // newer stays), "Gone" is Canceled (always goes).
     stubConfig();
-    stubCacheRecords([
-      { request_id: 'newer', title: 'Keep', status: 'COMPLETE' },
-      { request_id: 'older', title: 'Keep', status: 'COMPLETE' },
-      { request_id: 'cancelled', title: 'Gone', status: 'CANCELED' },
-    ]);
-    stubServiceXApi({
-      'https://default.example.org': {
-        newer: fakeStatus({ requestId: 'newer', title: 'Keep', submitTime: new Date(500) }),
-        older: fakeStatus({ requestId: 'older', title: 'Keep', submitTime: new Date(100) }),
-        cancelled: fakeStatus({ requestId: 'cancelled', title: 'Gone', status: 'Canceled' }),
-      },
-    });
-    await vscode.commands.executeCommand('servicex.refreshCache');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sx-clean-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'result.root'), 'x');
+      stubCacheRecords([
+        { request_id: 'newer', title: 'Keep', status: 'COMPLETE', data_dir: dir },
+        { request_id: 'older', title: 'Keep', status: 'COMPLETE', data_dir: dir },
+        { request_id: 'cancelled', title: 'Gone', status: 'CANCELED' },
+      ]);
+      stubServiceXApi({
+        'https://default.example.org': {
+          newer: fakeStatus({ requestId: 'newer', title: 'Keep', submitTime: new Date(500) }),
+          older: fakeStatus({ requestId: 'older', title: 'Keep', submitTime: new Date(100) }),
+          cancelled: fakeStatus({ requestId: 'cancelled', title: 'Gone', status: 'Canceled' }),
+        },
+      });
+      await vscode.commands.executeCommand('servicex.refreshCache');
 
-    stub(vscode.window, 'showWarningMessage', async () => 'Clean');
-    const deletedIds: string[] = [];
-    stub(cacheDbModule, 'deleteCacheRecord', (_cachePath: string, requestId: string) => {
-      deletedIds.push(requestId);
-      return true;
-    });
-    let infoMessage: string | undefined;
-    stub(vscode.window, 'showInformationMessage', (msg: string) => {
-      infoMessage = msg;
-      return Promise.resolve(undefined);
-    });
+      stub(vscode.window, 'showWarningMessage', async () => 'Clean');
+      const deletedIds: string[] = [];
+      stub(cacheDbModule, 'deleteCacheRecords', async (_cachePath: string, ids: string[]) => {
+        deletedIds.push(...ids);
+        return { removed: ids.length, failed: [] };
+      });
+      let infoMessage: string | undefined;
+      stub(vscode.window, 'showInformationMessage', (msg: string) => {
+        infoMessage = msg;
+        return Promise.resolve(undefined);
+      });
 
-    await vscode.commands.executeCommand('servicex.cleanAllGroups');
+      await vscode.commands.executeCommand('servicex.cleanAllGroups');
 
-    assert.deepStrictEqual(deletedIds.sort(), ['cancelled', 'older']);
-    assert.ok(infoMessage?.includes('Cleaned 2 cached request(s)'));
+      assert.deepStrictEqual(deletedIds.sort(), ['cancelled', 'older']);
+      assert.ok(infoMessage?.includes('Cleaned 2 cached request(s)'));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('servicex.cleanAllGroups reports nothing to clean when every group is already tidy', async () => {
@@ -643,9 +697,9 @@ suite('extension.ts - command handlers', () => {
     stubConfig();
     stub(vscode.window, 'showWarningMessage', async () => 'Delete All');
     const deletedIds: string[] = [];
-    stub(cacheDbModule, 'deleteCacheRecord', (_cachePath: string, requestId: string) => {
-      deletedIds.push(requestId);
-      return true;
+    stub(cacheDbModule, 'deleteCacheRecords', async (_cachePath: string, ids: string[]) => {
+      deletedIds.push(...ids);
+      return { removed: ids.length, failed: [] };
     });
     stub(vscode.window, 'showInformationMessage', () => Promise.resolve(undefined));
 
@@ -752,10 +806,13 @@ suite('extension.ts - command handlers', () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'servicex-copyfilelist-test-'));
     try {
       fs.writeFileSync(path.join(dataDir, 'current.root'), 'x');
+      fs.writeFileSync(path.join(dataDir, 'b.root.part'), 'x');
+      fs.mkdirSync(path.join(dataDir, '.hidden'));
+      fs.writeFileSync(path.join(dataDir, '.hidden', 'other.root'), 'x');
       await vscode.env.clipboard.writeText('sentinel-before');
 
       const item = new RequestItem(
-        makeEntry({ requestId: 'req-both', title: 'MySample', dataDir, fileList: ['/stale/old-path.root'] })
+        makeEntry({ requestId: 'req-both', title: 'MySample', dataDir, fileList: ['/stale/old-path.root', path.join(dataDir, 'current.root')] })
       );
       await vscode.commands.executeCommand('servicex.copyFileList', item);
 
@@ -768,7 +825,7 @@ suite('extension.ts - command handlers', () => {
     }
   });
 
-  test('servicex.copyFileList falls back to the record file_list when dataDir has nothing', async () => {
+  test('servicex.copyFileList does not copy unavailable paths', async () => {
     await vscode.env.clipboard.writeText('sentinel-before');
 
     const item = new RequestItem(
@@ -781,7 +838,7 @@ suite('extension.ts - command handlers', () => {
     );
     await vscode.commands.executeCommand('servicex.copyFileList', item);
 
-    assert.strictEqual(await vscode.env.clipboard.readText(), "{'MySample': ['/a/file1.root']}");
+    assert.strictEqual(await vscode.env.clipboard.readText(), 'sentinel-before');
   });
 
   test('servicex.openDashboard opens the transformation-request page for the entry\'s backend', async () => {
@@ -1056,8 +1113,6 @@ suite('extension.ts - dashboard command handlers', () => {
         'Date (Oldest First)',
         'Total Files (Most First)',
         'Total Files (Fewest First)',
-        'Total Size (Largest First)',
-        'Total Size (Smallest First)',
         'Status (A → Z)',
         'Status (Z → A)',
       ]
@@ -1191,7 +1246,7 @@ suite('extension.ts - servicex.showQuery', () => {
     assert.ok(captured.value!.content.includes('// Backend: default'));
     assert.ok(captured.value!.content.includes('// Codegen: uproot-raw'));
     assert.ok(captured.value!.content.includes('// Dataset: rucio://mc23_13p6TeV.601229'));
-    assert.ok(captured.value!.content.includes('"treename": "Events"'));
+    assert.ok(captured.value!.content.includes('"treename":"Events"'));
   });
 
   test('recovers the literal source of a python-function request', async () => {
