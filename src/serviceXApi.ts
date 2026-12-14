@@ -159,7 +159,7 @@ export class ServiceXApi {
     if (this.capabilities) {
       return this.capabilities;
     }
-    const res = await this.getWithAuth('/servicex');
+    const res = await this.getWithAuth('/servicex', AbortSignal.timeout(5000));
     if (!res.ok) {
       throw new Error(`ServiceX WebAPI error ${res.status}`);
     }
@@ -182,7 +182,7 @@ export class ServiceXApi {
     if (!capabilities.includes('poll_local_transformation_results')) {
       return undefined;
     }
-    const res = await this.getWithAuth(`/servicex/transformation/${requestId}/results`);
+    const res = await this.getWithAuth(`/servicex/transformation/${requestId}/results`, AbortSignal.timeout(5000));
     if (!res.ok) {
       throw new Error(`ServiceX WebAPI error ${res.status}`);
     }

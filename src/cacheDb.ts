@@ -139,71 +139,111 @@ export function submittedRecords(records: CacheDbRecord[]): CacheDbRecord[] {
   return records.filter((r) => r.request_id && r.status === 'SUBMITTED');
 }
 
-/**
- * Every per-request directory the servicex client has created under
- * `cachePath`, by request id. The client mkdirs `<cache_path>/<request_id>`
- * as soon as it first polls a transform's status, but only writes a db.json
- * record once the whole download finishes - so a cancelled or failed
- * transform leaves a directory here with no record at all. Listing the
- * directory itself is the only way to see (and clean up) those.
- */
+// The Python client also creates UUID directories for requests it never
+// commits to TinyDB. Never infer a request from an arbitrary folder name.
+const requestDirectory = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+
 export function listCacheDirectories(cachePath: string): string[] {
   try {
-    return fs
-      .readdirSync(cachePath, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && e.name !== '.servicex')
-      .map((e) => e.name);
+    return fs.readdirSync(cachePath, { withFileTypes: true })
+      .filter(e => e.isDirectory() && requestDirectory.test(e.name))
+      .map(e => e.name);
   } catch {
     return [];
   }
 }
 
-/**
- * Delete one request's downloaded files and its db.json record. Mirrors
- * ServiceXClient.delete_transform_from_cache in the Python client: looks the
- * record up by request_id and removes its data_dir from disk, then removes
- * the db.json entry.
- *
- * Also removes `<cachePath>/<requestId>` - the path the client derives when
- * it creates the download directory - so this cleans up a request whose
- * record never recorded a data_dir (still SUBMITTED) or has no record at all
- * (cancelled/failed, where the directory would otherwise be stranded with no
- * way to delete it). Returns whether anything was actually removed.
- */
-export function deleteCacheRecord(cachePath: string, requestId: string): boolean {
-  const dbPath = path.join(cachePath, '.servicex', 'db.json');
-  const dataDirs = new Set<string>([path.join(cachePath, requestId)]);
-  let found = false;
+const repairMessage = 'Cache deletion disabled. Back up and repair .servicex/db.json, then refresh.';
 
-  if (fs.existsSync(dbPath)) {
-    const raw = JSON.parse(fs.readFileSync(dbPath, 'utf8'));
-    const table = raw['_default'] ?? {};
-    for (const key of Object.keys(table)) {
-      if (table[key]?.request_id === requestId) {
-        if (typeof table[key].data_dir === 'string') {
-          dataDirs.add(table[key].data_dir);
-        }
-        delete table[key];
-        found = true;
+async function database(root: string) {
+  const file = path.join(root, '.servicex', 'db.json');
+  const text = await fs.promises.readFile(file, 'utf8').catch(error => {
+    if (error.code === 'ENOENT') return '{}';
+    throw new Error(repairMessage);
+  });
+  try {
+    const raw = JSON.parse(text);
+    const table: Record<string, CacheDbRecord> = raw._default ?? {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+        typeof table !== 'object' || Array.isArray(table) || raw._default === null) throw new Error();
+    return { file, raw, table };
+  } catch {
+    throw new Error(repairMessage);
+  }
+}
+
+export async function validateDatabase(root: string): Promise<void> {
+  await database(root);
+}
+
+export interface RemovalResult { removed: number; failed: string[] }
+
+/** Only remove direct request children of this cache. Re-read the database
+ * after filesystem work so records added during a long cleanup survive. */
+export async function deleteCacheRecords(
+  root: string, ids: string[], keepLabels: boolean, report?: (id: string) => void
+): Promise<RemovalResult> {
+  const { table } = await database(root);
+  const records = new Map(Object.values(table).map(r => [r.request_id, r]));
+  const removed = new Set<string>();
+  const failed: string[] = [];
+  for (const id of new Set(ids)) {
+    report?.(id);
+    const record = records.get(id);
+    const target = path.resolve(root, id);
+    if (!id || id.startsWith('.') || /[\\/]/.test(id) || path.dirname(target) !== path.resolve(root) ||
+        (record?.data_dir && path.isAbsolute(String(record.data_dir)) &&
+          path.resolve(String(record.data_dir)) !== target)) {
+      failed.push(id);
+      continue;
+    }
+    if (!record && !requestDirectory.test(id)) {
+      if (fs.existsSync(target)) failed.push(id);
+      continue;
+    }
+    try {
+      const stat = await fs.promises.lstat(target).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return undefined;
+      });
+      if (stat && !stat.isDirectory()) throw new Error('Unexpected cache entry');
+      if (stat) await fs.promises.rm(target, { recursive: true });
+      if (stat || record) removed.add(id);
+    } catch {
+      failed.push(id);
+    }
+  }
+  if (removed.size) {
+    const latest = await database(root);
+    let changed = false;
+    for (const [key, record] of Object.entries(latest.table)) {
+      if (record.request_id && removed.has(record.request_id)) {
+        delete latest.table[key];
+        changed = true;
       }
     }
-    if (found) {
-      raw['_default'] = table;
-      fs.writeFileSync(dbPath, JSON.stringify(raw));
+    if (changed) {
+      const tmp = latest.file + '.tmp-' + process.pid + '-' + Date.now();
+      try {
+        await fs.promises.writeFile(tmp, JSON.stringify(latest.raw), { flag: 'wx', mode: 0o600 });
+        await fs.promises.rename(tmp, latest.file);
+      } finally {
+        await fs.promises.unlink(tmp).catch(() => undefined);
+      }
+    }
+    if (!keepLabels) {
+      const labels = readLabels(root);
+      let dirty = false;
+      for (const id of removed) {
+        if (Object.hasOwn(labels, id)) {
+          delete labels[id];
+          dirty = true;
+        }
+      }
+      if (dirty) writeLabels(root, labels);
     }
   }
-
-  for (const dir of dataDirs) {
-    if (fs.existsSync(dir)) {
-      fs.rmSync(dir, { recursive: true, force: true });
-      found = true;
-    }
-  }
-  // Clears any label set for this request too - a label with nothing left
-  // to label is orphaned data, not something worth keeping around for a
-  // request id that could later be reused.
-  setLabel(cachePath, requestId, undefined);
-  return found;
+  return { removed: removed.size, failed };
 }
 
 const LABELS_FILENAME = 'labels.json';
@@ -249,8 +289,7 @@ function writeLabels(cachePath: string, labels: Record<string, string>): void {
  * (rather than storing an empty string) - so "no label" reads the same way
  * whether a label was never set or was explicitly cleared. A clear that
  * matches nothing already there is a no-op, not a write, since most requests
- * never get a label and deleteCacheRecord calls this unconditionally for
- * every request it removes.
+ * never get a label and bulk cleanup also updates this map.
  */
 export function setLabel(cachePath: string, requestId: string, label: string | undefined): void {
   const labels = readLabels(cachePath);
@@ -269,84 +308,16 @@ export function setLabel(cachePath: string, requestId: string, label: string | u
   writeLabels(cachePath, labels);
 }
 
-export interface DirectoryStats {
+interface Scan {
   sizeBytes: number;
   fileCount: number;
+  files: string[];
+  unavailable: boolean;
 }
 
-/**
- * Total size and file count of every regular file under `dirPath`,
- * recursively, in a single walk - used wherever both numbers are wanted
- * (e.g. a cache entry's "downloaded so far" progress needs both) so nothing
- * has to walk the same directory tree twice. Both are 0 for a path that
- * doesn't exist (e.g. a SUBMITTED request with no data_dir yet, or a cache
- * directory that hasn't been created). Skips entries that vanish mid-walk
- * (e.g. a concurrent delete) rather than throwing.
- */
-export function directoryStats(dirPath: string): DirectoryStats {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return { sizeBytes: 0, fileCount: 0 };
-  }
-
-  let sizeBytes = 0;
-  let fileCount = 0;
-  for (const entry of entries) {
-    const fullPath = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      const nested = directoryStats(fullPath);
-      sizeBytes += nested.sizeBytes;
-      fileCount += nested.fileCount;
-    } else if (entry.isFile()) {
-      fileCount++;
-      try {
-        sizeBytes += fs.statSync(fullPath).size;
-      } catch {
-        // Raced with a concurrent delete - just skip it.
-      }
-    }
-  }
-  return { sizeBytes, fileCount };
-}
-
-/** Total size in bytes of every regular file under `dirPath` - see directoryStats(). */
-export function directorySize(dirPath: string): number {
-  return directoryStats(dirPath).sizeBytes;
-}
-
-/**
- * Full path of every regular file under `dirPath`, recursively - the actual
- * paths "Copy File List" needs, as opposed to directoryStats()'s count.
- * Sorted so the clipboard output (and tests) don't depend on readdir's
- * platform-specific ordering. [] for a path that doesn't exist, same as
- * directoryStats().
- */
-export function listFiles(dirPath: string): string[] {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
-  const files: string[] = [];
-  for (const entry of entries) {
-    const fullPath = path.join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...listFiles(fullPath));
-    } else if (entry.isFile()) {
-      files.push(fullPath);
-    }
-  }
-  return files.sort();
-}
-
-// Share concurrent scans between the cache badge and request rows. Limit
-// outstanding metadata calls even when a directory contains thousands of files.
-const scans = new Map<string, Promise<DirectoryStats>>();
-export function scanDirectory(dir: string): Promise<DirectoryStats> {
+// Concurrent consumers share a walk. Never retain paths after the scan settles.
+const scans = new Map<string, Promise<Scan>>();
+export function scanDirectory(dir: string): Promise<Scan> {
   const pending = scans.get(dir);
   if (pending) return pending;
   const scan = walkDirectory(dir).finally(() => scans.delete(dir));
@@ -354,29 +325,41 @@ export function scanDirectory(dir: string): Promise<DirectoryStats> {
   return scan;
 }
 
-async function walkDirectory(dir: string): Promise<DirectoryStats> {
-  const result = { sizeBytes: 0, fileCount: 0 };
-  const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
-  let next = 0;
-  async function worker() {
-    while (next < entries.length) {
-      const entry = entries[next++];
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        const nested = await scanDirectory(full);
-        result.sizeBytes += nested.sizeBytes;
-        if (!entry.name.startsWith('.')) result.fileCount += nested.fileCount;
-      } else if (entry.isFile()) {
+async function walkDirectory(dir: string): Promise<Scan> {
+  const result: Scan = { sizeBytes: 0, fileCount: 0, files: [], unavailable: false };
+  const queue = [dir];
+  while (queue.length) {
+    const parent = queue.pop()!;
+    const entries = await fs.promises.readdir(parent, { withFileTypes: true }).catch(() => {
+      result.unavailable = true;
+      return [];
+    });
+    let next = 0;
+    async function worker() {
+      while (next < entries.length) {
+        const entry = entries[next++];
+        const full = path.join(parent, entry.name);
+        if (entry.isDirectory() && !entry.name.startsWith('.')) queue.push(full);
+        if (!entry.isFile()) continue;
         const stat = await fs.promises.stat(full).catch(() => undefined);
-        if (!stat) continue;
+        if (!stat) {
+          result.unavailable = true;
+          continue;
+        }
         result.sizeBytes += stat.size;
-        // Include scratch data in disk usage but exclude it from progress.
         if (!entry.name.startsWith('.') && !/\.(part|partial|tmp|download|[a-f0-9]{8})$/i.test(entry.name)) {
-          result.fileCount++;
+          result.files.push(full);
         }
       }
     }
+    await Promise.all(Array.from({ length: Math.min(8, entries.length) }, worker));
   }
-  await Promise.all(Array.from({ length: Math.min(8, entries.length) }, worker));
+  result.fileCount = result.files.length;
   return result;
+}
+
+export function outputPaths(dir: string, files: string[], manifest?: string[]): string[] {
+  if (!manifest?.length) return files;
+  const expected = new Set(manifest.map(file => path.resolve(dir, file)));
+  return files.filter(file => expected.has(path.resolve(file)));
 }

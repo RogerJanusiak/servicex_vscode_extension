@@ -347,7 +347,7 @@ suite('cacheTreeProvider.ts - TreeItem rendering', () => {
 
     const item = new RequestItem(entry);
 
-    assert.strictEqual(item.label, 'Complete');
+    assert.strictEqual(item.label, 'Complete with failures');
     assert.strictEqual(item.collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
     assert.ok(item.description?.toString().includes('→'), 'expected the submit → finish date range');
     assert.ok(!item.description?.toString().includes('Complete 8'), 'file counts should not be in the collapsed row');
@@ -802,7 +802,7 @@ suite('cacheTreeProvider.ts - CacheTreeProvider.getChildren (integration)', () =
   test('local progress ignores temporary files, respects totals and finishes after backend completion', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sx-progress-'));
     try {
-      const remote = fakeStatus({ status: 'Complete', files: 3, filesCompleted: 2, filesFailed: 1 });
+      const remote = fakeStatus({ status: 'Complete', files: 2, filesCompleted: 2, filesFailed: 0 });
       for (const name of ['a.root', '.DS_Store', 'b.root.part', 'b.root.abcd1234']) {
         fs.writeFileSync(path.join(dir, name), 'x');
       }
@@ -913,7 +913,7 @@ suite('cacheTreeProvider.ts - CacheTreeProvider.getChildren (integration)', () =
     const cachePath = fs.mkdtempSync(path.join(os.tmpdir(), 'servicex-orphan-test-'));
     try {
       fs.mkdirSync(path.join(cachePath, '.servicex'), { recursive: true });
-      const orphanDir = path.join(cachePath, 'cancelled-1');
+      const orphanDir = path.join(cachePath, 'd8343cf0-2a89-4e08-a536-9b39aac34384');
       fs.mkdirSync(orphanDir, { recursive: true });
       fs.writeFileSync(path.join(orphanDir, 'partial.root'), 'x'.repeat(512));
 
@@ -926,7 +926,7 @@ suite('cacheTreeProvider.ts - CacheTreeProvider.getChildren (integration)', () =
       stubCacheRecords([]);
       stubServiceXApi({
         'https://default.example.org': {
-          'cancelled-1': fakeStatus({ requestId: 'cancelled-1', title: 'MyQuery', status: 'Canceled' }),
+          'd8343cf0-2a89-4e08-a536-9b39aac34384': fakeStatus({ requestId: 'd8343cf0-2a89-4e08-a536-9b39aac34384', title: 'MyQuery', status: 'Canceled' }),
         },
       });
 
@@ -934,7 +934,7 @@ suite('cacheTreeProvider.ts - CacheTreeProvider.getChildren (integration)', () =
       const roots = (await provider.getChildren()) as TitleGroupItem[];
       const [item] = (await provider.getChildren(roots[0])) as RequestItem[];
 
-      assert.strictEqual(item.entry.requestId, 'cancelled-1');
+      assert.strictEqual(item.entry.requestId, 'd8343cf0-2a89-4e08-a536-9b39aac34384');
       assert.strictEqual(item.entry.title, 'MyQuery');
       assert.strictEqual(item.entry.status, 'Canceled');
       assert.strictEqual(item.entry.sizeBytes, 512);
@@ -952,7 +952,7 @@ suite('cacheTreeProvider.ts - CacheTreeProvider.getChildren (integration)', () =
   test('a directory whose request the backend no longer knows still shows, marked stale', async () => {
     const cachePath = fs.mkdtempSync(path.join(os.tmpdir(), 'servicex-orphan-unknown-'));
     try {
-      fs.mkdirSync(path.join(cachePath, 'long-gone'), { recursive: true });
+      fs.mkdirSync(path.join(cachePath, 'd8343cf0-2a89-4e08-a536-9b39aac34385'), { recursive: true });
 
       stub(configModule, 'loadConfig', () => ({
         endpoints: [DEFAULT_ENDPOINT],
@@ -967,7 +967,7 @@ suite('cacheTreeProvider.ts - CacheTreeProvider.getChildren (integration)', () =
       const roots = (await provider.getChildren()) as TitleGroupItem[];
       const [item] = (await provider.getChildren(roots[0])) as RequestItem[];
 
-      assert.strictEqual(item.entry.requestId, 'long-gone');
+      assert.strictEqual(item.entry.requestId, 'd8343cf0-2a89-4e08-a536-9b39aac34385');
       assert.strictEqual(item.entry.stale, true);
       assert.strictEqual(item.entry.status, 'Not found on any backend');
     } finally {

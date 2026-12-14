@@ -2,6 +2,24 @@
 
 All notable changes to the "ServiceX Helper" extension will be documented in this file.
 
+## [0.7.0] - 2026-12-14
+
+### Cache management
+
+- Choose **Keep Labels** in a deletion dialog to retain request labels.
+- Cleanup protects incomplete and unavailable downloads, shows the failure types selected for removal and checks that the cache folder has not changed.
+- Only database records and UUID-named request directories are included. A damaged database blocks deletion until repaired.
+- Bulk operations remove files asynchronously, report failures and update the database once per batch.
+- Relative cache paths use the workspace folder, or the configuration file's directory when no folder is open.
+
+### Progress and responsiveness
+
+- Cache loads share a bounded queue. Rows update as results arrive and preserve expansion and label edits. Refresh errors remain visible.
+- Download counts and **Copy File List** check local files and exclude temporary outputs. The header tracks requests and disk usage as rows change.
+- Partial failures have their own status. Missing local files, offline storage and signed URL results are distinguished in request details.
+- Dashboard details appear while optional sizes load. Stale rows no longer offer cancellation. Size sorting is available only for the local cache.
+- **Show Query** preserves the original JSON numeric literals, including large integers.
+
 ## [0.6.3] - 2026-12-14
 
 ### Fixed

@@ -10,15 +10,27 @@ title and refreshed from the backend.
 Hovering over a row gives you:
 - On a single request: **Delete from Cache** - removes its downloaded files
   and cache record.
-- On a title group: **Clean Old Requests** - keeps only the most recently
-  submitted completed request under that title, deleting older completed
-  runs plus any cancelled or failed ones, or **Delete Entire Group** -
-  removes every locally cached request under that title.
+- On a title group, **Clean Old Requests** keeps the newest usable download
+  and skips incomplete or unavailable copies. It also selects Canceled,
+  Fatal and Bad Dataset runs. **Delete Entire Group** removes all requests
+  under that title, including any hidden by filters.
+
+In deletion dialogs, choose the **Keep Labels** option to retain your
+request labels. The standard action removes them. Check the cache folder
+in the dialog before confirming. If the local database is corrupt, the
+extension blocks deletion until you back up and repair `.servicex/db.json`.
+
+Relative cache paths resolve from the first workspace folder, or from the
+configuration file's directory when no folder is open. Use an absolute
+path if you run the Python client from another directory. The extension
+recognizes requests recorded in the database and UUID-named request
+directories. Keep unrelated folders outside the cache.
 
 Right-clicking a single request also gives you:
 - **Copy Request ID** - copies the request ID to the clipboard.
 - **Copy File List** - copies the paths of that request's downloaded files
-  (one per line) to the clipboard.
+  as a Python dictionary such as `{'Sample': ['/cache/run/a.root']}`.
+  Hidden files and incomplete transfers are excluded.
 - **Show Query** - opens the query that produced the request in a scratch
   editor. See below.
 

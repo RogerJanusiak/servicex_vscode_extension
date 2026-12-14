@@ -110,7 +110,7 @@ function expandCachePath(rawPath: string | undefined): string {
 }
 
 export function loadConfig(explicitConfigPath?: string, startDir?: string): ServiceXConfig {
-  const configFile = explicitConfigPath ?? findConfigFile(startDir ?? process.cwd());
+  const configFile = explicitConfigPath ? path.resolve(startDir ?? process.cwd(), explicitConfigPath) : findConfigFile(startDir ?? process.cwd());
   if (!configFile || !fs.existsSync(configFile)) {
     throw new Error(
       "Can't find a .servicex or servicex.yaml config file" +
@@ -128,7 +128,7 @@ export function loadConfig(explicitConfigPath?: string, startDir?: string): Serv
   return {
     endpoints,
     defaultEndpoint: doc['default-endpoint'] ?? doc.default_endpoint,
-    cachePath: expandCachePath(doc['cache-path'] ?? doc.cache_path),
+    cachePath: path.resolve(startDir ?? path.dirname(configFile), expandCachePath(doc['cache-path'] ?? doc.cache_path)),
     configFile,
   };
 }

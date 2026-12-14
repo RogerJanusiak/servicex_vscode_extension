@@ -47,17 +47,10 @@ suite('queryDecoder.ts - classifySelection', () => {
 });
 
 suite('queryDecoder.ts - decodeSelection', () => {
-  test('pretty-prints a JSON selection', () => {
-    const decoded = decodeSelection('[{"treename":"Events","filter_name":["MET_pt"]}]');
-
-    assert.strictEqual(decoded?.kind, 'json');
-    assert.strictEqual(decoded?.language, 'jsonc');
-    assert.strictEqual(
-      decoded?.body,
-      ['[', '  {', '    "treename": "Events",', '    "filter_name": [', '      "MET_pt"', '    ]', '  }', ']'].join(
-        '\n'
-      )
-    );
+  test('preserves JSON numeric tokens without rounding them', () => {
+    for (const body of ['{"event":9007199254740993}', '[{"n":-9007199254740993,"v":1.2e-5}]']) {
+      assert.deepStrictEqual(decodeSelection(body), { kind: 'json', body, language: 'jsonc' });
+    }
   });
 
   test('recovers the literal source of a python-function query', () => {
