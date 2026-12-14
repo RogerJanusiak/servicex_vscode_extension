@@ -1,3 +1,9 @@
+export class ServiceXHttpError extends Error {
+  constructor(readonly status: number, message = `ServiceX WebAPI error ${status}`) {
+    super(message);
+  }
+}
+
 export class NotFoundError extends Error {}
 
 export interface TransformStatus {
@@ -47,6 +53,7 @@ function parseTransformStatus(o: any): TransformStatus {
  * single transform's status the same way the Python CLI does.
  */
 export class ServiceXApi {
+  private refreshing?: Promise<string>;
   private accessToken?: string;
   private capabilities?: string[];
 
@@ -59,30 +66,39 @@ export class ServiceXApi {
         return this.accessToken;
       }
     }
+    // All cache rows for this endpoint start together on first load.
+    this.refreshing ??= this.refreshAccessToken().finally(() => { this.refreshing = undefined; });
+    return this.refreshing;
+  }
+
+  private async refreshAccessToken(): Promise<string> {
     if (!this.refreshToken) {
       throw new Error('No refresh token configured for this ServiceX endpoint');
     }
     const res = await fetch(`${this.endpoint}/token/refresh`, {
       method: 'POST',
+      signal: AbortSignal.timeout(15000),
       headers: { Authorization: `Bearer ${this.refreshToken}` },
     });
     if (!res.ok) {
-      throw new Error(`ServiceX access token request rejected [${res.status}]`);
+      throw new ServiceXHttpError(res.status, `ServiceX access token request rejected [${res.status}]`);
     }
     const body: any = await res.json();
     this.accessToken = body.access_token;
     return this.accessToken!;
   }
 
-  private async getWithAuth(path: string): Promise<Response> {
+  private async getWithAuth(path: string, signal?: AbortSignal): Promise<Response> {
     let token = await this.ensureAccessToken(false);
     let res = await fetch(`${this.endpoint}${path}`, {
+      signal,
       headers: { Authorization: `Bearer ${token}` },
     });
     if (res.status === 401) {
       // Token may have just expired; refresh once and retry.
       token = await this.ensureAccessToken(true);
       res = await fetch(`${this.endpoint}${path}`, {
+        signal,
         headers: { Authorization: `Bearer ${token}` },
       });
     }
@@ -90,12 +106,12 @@ export class ServiceXApi {
   }
 
   async getTransformStatus(requestId: string): Promise<TransformStatus> {
-    const res = await this.getWithAuth(`/servicex/transformation/${requestId}`);
+    const res = await this.getWithAuth(`/servicex/transformation/${requestId}`, AbortSignal.timeout(15000));
     if (res.status === 404) {
       throw new NotFoundError(`Transform ID ${requestId} not found`);
     }
     if (!res.ok) {
-      throw new Error(`ServiceX WebAPI error ${res.status}`);
+      throw new ServiceXHttpError(res.status);
     }
     return parseTransformStatus(await res.json());
   }
@@ -108,9 +124,9 @@ export class ServiceXApi {
    * transform shape in a "requests" array instead of returning one directly.
    */
   async getAllTransforms(): Promise<TransformStatus[]> {
-    const res = await this.getWithAuth('/servicex/transformation');
+    const res = await this.getWithAuth('/servicex/transformation', AbortSignal.timeout(15000));
     if (!res.ok) {
-      throw new Error(`ServiceX WebAPI error ${res.status}`);
+      throw new ServiceXHttpError(res.status);
     }
     const body: any = await res.json();
     return (body.requests ?? []).map(parseTransformStatus);

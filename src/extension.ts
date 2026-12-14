@@ -1,3 +1,4 @@
+import { readStatus, statusFailure } from './statusRetry';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -15,9 +16,10 @@ import {
   FailureFilter,
   SortBy,
   SortDirection,
+  downloadProgress,
 } from './cacheTreeProvider';
 import { loadConfig, ServiceXConfig, EndpointConfig } from './config';
-import { deleteCacheRecord, directorySize, directoryStats, listFiles, setLabel } from './cacheDb';
+import { deleteCacheRecord, scanDirectory, readCacheRecords, listCacheDirectories, listFiles, setLabel } from './cacheDb';
 import { pickDateFilter, pickFailureFilter, pickMulti } from './filterPrompts';
 import { pythonFileListLiteral } from './pythonRepr';
 import { decodeQastle, pythonInterpreterCandidates } from './pythonBridge';
@@ -307,7 +309,7 @@ function registerLivePolling(
 
   context.subscriptions.push(
     treeView.onDidExpandElement(({ element }) => {
-      if (!(element instanceof RequestItem) || isTerminalStatus(element.entry.status)) {
+      if (!(element instanceof RequestItem) || element.entry.stale || (isTerminalStatus(element.entry.status) && !element.entry.awaitingDownload)) {
         return;
       }
       const requestId = element.entry.requestId;
@@ -315,26 +317,36 @@ function registerLivePolling(
       if (timers.has(requestId) || !backendName) {
         return;
       }
-      timers.set(
-        requestId,
-        setInterval(async () => {
+      let busy = false;
+      const timer = setInterval(async () => {
+        if (busy) return;
+        const current = provider.getEntries().find(e => e.requestId === requestId);
+        if (!current || current.stale) return stop(requestId);
+        const active = () => timers.get(requestId) === timer && provider.getEntries().includes(current);
+        busy = true;
+        try {
           const endpoint = resolveConfig().endpoints.find((e) => e.name === backendName);
           if (!endpoint) {
             stop(requestId);
             return;
           }
-          try {
-            const patch = await pollEntry(element.entry, endpoint);
-            const stillShown = provider.updateEntry(requestId, patch);
-            if (!stillShown || (patch.status && isTerminalStatus(patch.status))) {
-              stop(requestId);
-            }
-          } catch {
-            // Transient failure (network blip, token hiccup) - leave the
-            // last known values in place and try again next tick.
+          const patch = await readStatus(() => pollEntry(current, endpoint), active);
+          if (!active()) return;
+          const stillShown = provider.updateEntry(requestId, patch);
+          if (!stillShown || (patch.status && isTerminalStatus(patch.status) && !patch.awaitingDownload)) {
+            stop(requestId);
           }
-        }, LIVE_POLL_INTERVAL_MS)
-      );
+        } catch (error) {
+          if (!active()) return;
+          stop(requestId);
+          provider.updateEntry(requestId, {
+            status: statusFailure(error), stale: true, awaitingDownload: false,
+          });
+        } finally {
+          busy = false;
+        }
+      }, LIVE_POLL_INTERVAL_MS);
+      timers.set(requestId, timer);
     })
   );
 
@@ -375,7 +387,11 @@ const pollDashboardEntry: PollFn = async (entry, endpoint) => {
  *  downloadedFiles), which a plain status call alone wouldn't move. */
 const pollCacheEntry: PollFn = async (entry, endpoint) => {
   const status = await getServiceXApi(endpoint).getTransformStatus(entry.requestId);
-  const stats = entry.dataDir ? directoryStats(entry.dataDir) : undefined;
+  const local = status.status === 'Complete'
+    ? readCacheRecords(resolveConfig().cachePath).records.find(r =>
+        r.request_id === entry.requestId && r.status !== 'SUBMITTED')
+    : undefined;
+  const dir = typeof local?.data_dir === 'string' ? local.data_dir : entry.dataDir;
   return {
     status: status.status,
     submitTime: status.submitTime,
@@ -383,7 +399,7 @@ const pollCacheEntry: PollFn = async (entry, endpoint) => {
     files: status.files,
     filesCompleted: status.filesCompleted,
     filesFailed: status.filesFailed,
-    ...(stats ? { sizeBytes: stats.sizeBytes, downloadedFiles: stats.fileCount } : {}),
+    ...await downloadProgress(local ?? {}, dir, status),
   };
 };
 
@@ -396,14 +412,20 @@ export function activate(context: vscode.ExtensionContext) {
   vscode.commands.executeCommand('setContext', 'servicex.groupingEnabled', true);
   registerLivePolling(context, treeView, cacheTreeProvider, pollCacheEntry);
 
-  /** Shows the total size of everything currently on disk under the cache
-   *  path, as a badge next to the view title - always visible, independent
+  /** Shows the number of cached transform requests and their total size on
+   *  disk, as a badge next to the view title - always visible, independent
    *  of whatever filter is active. Recomputed straight from disk (not the
    *  provider's fetched entries) so it stays accurate after a delete even
    *  when the tree hasn't been re-fetched yet. */
-  const updateCacheSizeLabel = () => {
+  let badgeVersion = 0;
+  const updateCacheSizeLabel = async () => {
+    const version = ++badgeVersion;
     try {
-      treeView.description = formatBytes(directorySize(resolveConfig().cachePath));
+      const cachePath = resolveConfig().cachePath;
+      const count = listCacheDirectories(cachePath).length;
+      const stats = await scanDirectory(cachePath);
+      if (version !== badgeVersion) return;
+      treeView.description = `${count} request${count === 1 ? '' : 's'} · ${formatBytes(stats.sizeBytes)}`;
     } catch {
       treeView.description = undefined;
     }
@@ -774,7 +796,7 @@ export function activate(context: vscode.ExtensionContext) {
           },
           async () => {
             const api = getServiceXApi(endpoint);
-            const status = await api.getTransformStatus(item.entry.requestId);
+            const status = await readStatus(() => api.getTransformStatus(item.entry.requestId));
             if (!status.selection?.trim()) {
               return undefined;
             }

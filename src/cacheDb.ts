@@ -342,3 +342,41 @@ export function listFiles(dirPath: string): string[] {
   }
   return files.sort();
 }
+
+// Share concurrent scans between the cache badge and request rows. Limit
+// outstanding metadata calls even when a directory contains thousands of files.
+const scans = new Map<string, Promise<DirectoryStats>>();
+export function scanDirectory(dir: string): Promise<DirectoryStats> {
+  const pending = scans.get(dir);
+  if (pending) return pending;
+  const scan = walkDirectory(dir).finally(() => scans.delete(dir));
+  scans.set(dir, scan);
+  return scan;
+}
+
+async function walkDirectory(dir: string): Promise<DirectoryStats> {
+  const result = { sizeBytes: 0, fileCount: 0 };
+  const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
+  let next = 0;
+  async function worker() {
+    while (next < entries.length) {
+      const entry = entries[next++];
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const nested = await scanDirectory(full);
+        result.sizeBytes += nested.sizeBytes;
+        if (!entry.name.startsWith('.')) result.fileCount += nested.fileCount;
+      } else if (entry.isFile()) {
+        const stat = await fs.promises.stat(full).catch(() => undefined);
+        if (!stat) continue;
+        result.sizeBytes += stat.size;
+        // Include scratch data in disk usage but exclude it from progress.
+        if (!entry.name.startsWith('.') && !/\.(part|partial|tmp|download|[a-f0-9]{8})$/i.test(entry.name)) {
+          result.fileCount++;
+        }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(8, entries.length) }, worker));
+  return result;
+}

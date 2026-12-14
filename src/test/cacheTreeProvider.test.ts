@@ -12,6 +12,7 @@ import {
   RequestItem,
   TitleGroupItem,
   buildRequestDetails,
+  downloadProgress,
   clearServiceXApiCache,
   computeCleanPlan,
   filterEntries,
@@ -481,8 +482,16 @@ suite('cacheTreeProvider.ts - TreeItem rendering', () => {
     );
 
     assert.ok(
-      details.some((d) => d.label === 'Progress: █████░░░░░░░░░░░░░░░ 25% (5/20 files downloaded)')
+      details.some((d) => d.label === 'Progress: ███████░░░░░░░░░░░░░ 33% (5/15 files downloaded)')
     );
+  });
+
+  test('download progress excludes failed inputs and waits for a successful output', () => {
+    const entry = makeEntry({ status: 'Complete', awaitingDownload: true,
+      files: 10, filesFailed: 2, filesCompleted: 8, downloadedFiles: 6 });
+    assert.ok(buildRequestDetails(entry).some(d => String(d.label).includes('75% (6/8 files downloaded)')));
+    const waiting = { ...entry, status: 'Running', filesCompleted: 0, downloadedFiles: 0 };
+    assert.ok(!buildRequestDetails(waiting).some(d => String(d.label).startsWith('Progress:')));
   });
 
   test('buildRequestDetails omits the progress bar for a terminal status', () => {
@@ -664,7 +673,7 @@ suite('cacheTreeProvider.ts - CacheTreeProvider.getChildren (integration)', () =
       ]);
       stubServiceXApi({
         'https://default.example.org': {
-          downloaded: fakeStatus({ requestId: 'downloaded', title: 'A' }),
+          downloaded: fakeStatus({ requestId: 'downloaded', title: 'A', files: 2, filesCompleted: 2 }),
           submitted: fakeStatus({ requestId: 'submitted', title: 'B', status: 'Running' }),
         },
       });
@@ -766,9 +775,50 @@ suite('cacheTreeProvider.ts - CacheTreeProvider.getChildren (integration)', () =
 
       const details = await provider.getChildren(item);
 
-      assert.ok(details.some((d) => d.label === 'Progress: ██████░░░░░░░░░░░░░░ 30% (3/10 files downloaded)'));
+      assert.ok(details.some((d) => d.label === 'Progress: ████████░░░░░░░░░░░░ 38% (3/8 files downloaded)'));
     } finally {
       fs.rmSync(cachePath, { recursive: true, force: true });
+    }
+  });
+
+  test('shows the local cache before a slow status request finishes', async () => {
+    stubConfig();
+    stubCacheRecords([{ request_id: 'slow', title: 'Local title', status: 'SUBMITTED' }]);
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    stub(getServiceXApi(DEFAULT_ENDPOINT), 'getTransformStatus', async () => {
+      await wait;
+      return fakeStatus({ requestId: 'slow', title: 'Remote title' });
+    });
+    const provider = new CacheTreeProvider();
+    const rows = await provider.getChildren() as TitleGroupItem[];
+    assert.strictEqual(rows[0].label, 'Local title');
+    assert.strictEqual(provider.getEntries()[0].status, 'Checking status…');
+    finish();
+    await provider.ensureLoaded();
+    assert.strictEqual(provider.getEntries()[0].title, 'Remote title');
+  });
+
+  test('local progress ignores temporary files, respects totals and finishes after backend completion', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sx-progress-'));
+    try {
+      const remote = fakeStatus({ status: 'Complete', files: 3, filesCompleted: 2, filesFailed: 1 });
+      for (const name of ['a.root', '.DS_Store', 'b.root.part', 'b.root.abcd1234']) {
+        fs.writeFileSync(path.join(dir, name), 'x');
+      }
+      const partial = await downloadProgress({}, dir, remote);
+      assert.strictEqual(partial.downloadedFiles, 1);
+      assert.strictEqual(partial.sizeBytes, 4);
+      assert.strictEqual(partial.awaitingDownload, true);
+      fs.writeFileSync(path.join(dir, 'b.root'), 'x');
+      fs.writeFileSync(path.join(dir, 'extra'), 'x');
+      const done = await downloadProgress({}, dir, remote);
+      assert.strictEqual(done.downloadedFiles, 2);
+      assert.strictEqual(done.awaitingDownload, false);
+      const recorded = await downloadProgress({ file_list: ['a.root', 'a.root'] }, dir, remote);
+      assert.strictEqual(recorded.downloadedFiles, 1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -975,7 +1025,7 @@ suite('cacheTreeProvider.ts - CacheTreeProvider.getChildren (integration)', () =
     const entries = (await provider.getChildren(roots[0])) as RequestItem[];
 
     assert.strictEqual(entries[0].entry.stale, true);
-    assert.strictEqual(entries[0].entry.status, 'Error: ServiceX WebAPI error 500');
+    assert.strictEqual(entries[0].entry.status, 'Extension failed to check status · ServiceX WebAPI error 500');
   });
 
   test('refresh() forces the next getChildren() call to re-fetch', async () => {

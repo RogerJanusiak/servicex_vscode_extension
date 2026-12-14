@@ -2,6 +2,14 @@
 
 All notable changes to the "ServiceX Helper" extension will be documented in this file.
 
+## [0.6.3] - 2026-12-14
+
+### Fixed
+
+- The cache panel scans large directories asynchronously and shows local requests while it checks backend statuses. The panel header shows the request count and disk usage.
+- Download progress uses the number of successfully transformed files and excludes common temporary files. Expanded requests continue updating after the backend finishes while downloads are pending.
+- The extension retries temporary status lookup failures up to three times. If it still cannot retrieve the status, it stops polling and identifies the lookup failure separately from a failed transform. Use Refresh to try again.
+
 ## [0.6.2] - 2026-09-12
 
 ### Added

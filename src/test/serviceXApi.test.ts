@@ -35,6 +35,16 @@ suite('serviceXApi.ts', () => {
     globalThis.fetch = originalFetch;
   });
 
+  test('concurrent status requests share one token refresh', async () => {
+    const { calls } = mockFetch([
+      { status: 200, body: { access_token: makeJwt(Date.now() / 1000 + 3600) } },
+      { status: 200, body: { status: 'Complete' } },
+    ]);
+    const api = new ServiceXApi('https://example.org', 'refresh-token');
+    await Promise.all(['a', 'b', 'c'].map(id => api.getTransformStatus(id)));
+    assert.strictEqual(calls.filter(c => c.url.endsWith('/token/refresh')).length, 1);
+  });
+
   test('getTransformStatus refreshes a token then fetches the status', async () => {
     const accessToken = makeJwt(Date.now() / 1000 + 3600);
     const { calls } = mockFetch([
