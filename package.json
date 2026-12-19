@@ -2,7 +2,7 @@
   "name": "servicex-vscode-extension",
   "displayName": "ServiceX Helper",
   "description": "Manage ServiceX transform caches and jobs from VS Code",
-  "version": "0.7.0",
+  "version": "0.8.3",
   "publisher": "RogerJanusiak",
   "license": "BSD-3-Clause",
   "icon": "resources/icon.png",
@@ -148,11 +148,6 @@
         "icon": "$(clear-all)"
       },
       {
-        "command": "servicex.findTransform",
-        "title": "ServiceX: Find Transform",
-        "icon": "$(search)"
-      },
-      {
         "command": "servicex.storage",
         "title": "ServiceX: Cache Storage Overview",
         "icon": "$(database)"
@@ -206,6 +201,21 @@
         "command": "servicex.failureDetails",
         "title": "ServiceX: Show Failure Details",
         "icon": "$(warning)"
+      },
+      {
+        "command": "servicex.searchCache",
+        "title": "ServiceX: Search Cached Transforms",
+        "icon": "$(search)"
+      },
+      {
+        "command": "servicex.searchDashboard",
+        "title": "ServiceX: Search Dashboard",
+        "icon": "$(search)"
+      },
+      {
+        "command": "servicex.deleteVisibleCache",
+        "title": "ServiceX: Delete Visible Cached Transforms",
+        "icon": "$(trash)"
       }
     ],
     "viewsContainers": {
@@ -274,7 +284,7 @@
         {
           "command": "servicex.deleteAllCache",
           "when": "view == servicexCacheView",
-          "group": "3_danger@2"
+          "group": "3_danger@3"
         },
         {
           "command": "servicex.openDashboardFilterMenu",
@@ -307,11 +317,6 @@
           "group": "1_filter"
         },
         {
-          "command": "servicex.findTransform",
-          "when": "view == servicexCacheView || view == servicexDashboardView",
-          "group": "navigation@0"
-        },
-        {
           "command": "servicex.storage",
           "when": "view == servicexCacheView",
           "group": "2_tools"
@@ -325,6 +330,21 @@
           "command": "servicex.lookup",
           "when": "view == servicexCacheView || view == servicexDashboardView",
           "group": "2_tools"
+        },
+        {
+          "command": "servicex.searchCache",
+          "when": "view == servicexCacheView",
+          "group": "navigation@0"
+        },
+        {
+          "command": "servicex.searchDashboard",
+          "when": "view == servicexDashboardView",
+          "group": "navigation@0"
+        },
+        {
+          "command": "servicex.deleteVisibleCache",
+          "when": "view == servicexCacheView",
+          "group": "3_danger@2"
         }
       ],
       "view/item/context": [

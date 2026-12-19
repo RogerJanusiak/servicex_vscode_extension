@@ -7,6 +7,18 @@ It adds a "ServiceX Helper" icon to the Activity Bar with a "Cached Transforms" 
 which lists every transform request in your local ServiceX cache, grouped by
 title and refreshed from the backend.
 
+Click the magnifying glass in **Cached Transforms** or **Dashboard** to
+filter that view as you type. Search matches any part of the sample title,
+ignoring case. Use the filter menu to select a backend or status.
+Press Enter to keep the search or Esc to restore the previous one. Submit
+an empty search to keep only the other filters.
+
+In **Cached Transforms**, check the matching count and size, then choose
+**… → Delete Visible Cached Transforms**. This includes all matching requests
+inside collapsed groups. If everything matches, the confirmation warns that
+the entire cache is selected. **Delete All Cached Transforms** always ignores
+filters and search.
+
 Hovering over a row gives you:
 - On a single request: **Delete from Cache** - removes its downloaded files
   and cache record.
@@ -34,12 +46,10 @@ Right-clicking a single request also gives you:
 - **Show Query** - opens the query that produced the request in a scratch
   editor. See below.
 
-## Find and compare runs
+## Look up and compare runs
 
-Use **ServiceX: Find Transform** to search by ID, title or label across both
-views, including hidden rows and older dashboard entries. Use **Look Up
-Request ID** for an explicit lookup on a chosen backend. The dashboard
-starts with 30 requests per backend. **Load More** adds 30, and **Show all
+Use **Look Up Request ID** for an explicit lookup on a chosen backend.
+The dashboard starts with 30 requests per backend. **Load More** adds 30, and **Show all
 fetched requests** applies your filters to the entire fetched history.
 
 Right-click a request and choose **Select for Comparison**, then choose

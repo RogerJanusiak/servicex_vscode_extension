@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as vscode from 'vscode';
-import { CacheEntry, CacheNode, CacheTreeProvider, RequestItem, dashboardEntry, displayStatus,
+import { CacheEntry, CacheNode, CacheTreeProvider, RequestItem, dashboardEntry,
   formatBytes, getServiceXApi, groupByTitle } from './cacheTreeProvider';
 import { TransformStatus } from './serviceXApi';
 import { ServiceXConfig } from './config';
@@ -27,35 +27,6 @@ export async function reveal(panel: Panel, entry: CacheEntry) {
   }
   if (row) await view.reveal(row, { select: true, focus: true, expand: true });
   else vscode.window.showInformationMessage('The request is no longer in this view. Try refreshing.');
-}
-
-export async function findTransform(cache: Panel, dashboard: Panel) {
-  // Include the complete in-memory history, with no per-keystroke fetches.
-  await Promise.all([cache.provider.getChildren(), dashboard.provider.getChildren()]);
-  const matches = new Map<string, { entry: CacheEntry; panels: Panel[] }>();
-  for (const panel of [cache, dashboard]) {
-    for (const entry of panel.provider.getEntries()) {
-      const key = entry.requestId;
-      const match = matches.get(key);
-      if (match) match.panels.push(panel);
-      else matches.set(key, { entry, panels: [panel] });
-    }
-  }
-  const rows = [...matches.values()].map(({ entry, panels }) => ({
-    entry, panels, label: entry.title, description: [entry.label, entry.backend, displayStatus(entry)].filter(Boolean).join(' · '),
-    detail: `${entry.requestId} · ${dateOf(entry)}`,
-  }));
-  const pick = await vscode.window.showQuickPick(rows, {
-    title: 'Find Transform · all fetched requests', matchOnDescription: true, matchOnDetail: true,
-    placeHolder: 'Title, label or request ID. For an unlisted ID use ServiceX: Look Up Request ID.',
-  });
-  if (!pick) return;
-  const where = pick.panels.length > 1 ? await vscode.window.showQuickPick(['Cache', 'Dashboard']) :
-    pick.panels[0] === cache ? 'Cache' : 'Dashboard';
-  if (!where) return;
-  const panel = where === 'Cache' ? cache : dashboard;
-  const current = panel.provider.getEntries().find(e => e.requestId === pick.entry.requestId);
-  if (current) await reveal(panel, current);
 }
 
 export class SpaceWarning {
@@ -120,7 +91,6 @@ export function registerWorkflows(context: vscode.ExtensionContext, cache: Panel
     }));
   };
   command('loadMore', (backend: string, all = false) => dashboard.provider.loadMore(backend, all));
-  command('findTransform', () => findTransform(cache, dashboard));
   command('lookup', async () => {
     const id = (await vscode.window.showInputBox({ prompt: 'Full ServiceX request ID',
       validateInput: s => /^[a-zA-Z0-9_-]+$/.test(s.trim()) ? undefined : 'Enter a request ID' }))?.trim();

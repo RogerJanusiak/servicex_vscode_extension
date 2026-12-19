@@ -142,6 +142,7 @@ function makeUpdateFilterMessage(provider: CacheTreeProvider, treeView: vscode.T
       return;
     }
     const parts: string[] = [];
+    if (provider.getSearch()) parts.push(`search “${provider.getSearch()}”`);
     const status = provider.getStatusFilter();
     if (status) {
       parts.push(`status: ${Array.from(status).join(', ')}`);
@@ -162,6 +163,34 @@ function makeUpdateFilterMessage(provider: CacheTreeProvider, treeView: vscode.T
     }
     treeView.message = `Filtered by ${parts.join(' · ')}`;
   };
+}
+
+function searchTransforms(provider: CacheTreeProvider, updateMessage: () => void, title: string): Promise<void> {
+  const previous = provider.getSearch();
+  const input = vscode.window.createInputBox();
+  input.title = title;
+  input.placeholder = 'Filter by sample name';
+  input.prompt = 'Enter to apply, Esc to cancel. Submit an empty search to clear it.';
+  input.value = previous;
+  const apply = (value: string) => {
+    provider.setSearch(value);
+    updateMessage();
+  };
+  return new Promise(resolve => {
+    let accepted = false;
+    input.onDidChangeValue(apply);
+    input.onDidAccept(() => {
+      accepted = true;
+      apply(input.value);
+      input.hide();
+    });
+    input.onDidHide(() => {
+      if (!accepted) apply(previous);
+      input.dispose();
+      resolve();
+    });
+    input.show();
+  });
 }
 
 /** The "Filter..." hub QuickPick and each filter dimension's own picker -
@@ -290,12 +319,14 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(treeView);
   vscode.commands.executeCommand('setContext', 'servicex.groupingEnabled', true);
 
-  // Derive totals from the same unfiltered snapshot as the tree. This also
+  // Derive totals from the same filtered snapshot as the tree. This also
   // updates on poll ticks without starting a second recursive disk walk.
   const updateCacheSizeLabel = () => {
-    const entries = cacheTreeProvider.getEntries();
+    const entries = cacheTreeProvider.filteredEntries();
     const size = entries.reduce((sum, entry) => sum + entry.sizeBytes, 0);
-    treeView.description = `${entries.length} request${entries.length === 1 ? '' : 's'} · ${formatBytes(size)}`;
+    treeView.description = cacheTreeProvider.hasActiveFilter()
+      ? `${entries.length} of ${cacheTreeProvider.getEntries().length} · ${formatBytes(size)}`
+      : `${entries.length} request${entries.length === 1 ? '' : 's'} · ${formatBytes(size)}`;
   };
   context.subscriptions.push(cacheTreeProvider.onDidChangeTreeData(updateCacheSizeLabel),
     cacheTreeProvider.onDidLoad(updateCacheSizeLabel));
@@ -317,7 +348,8 @@ export function activate(context: vscode.ExtensionContext) {
   }
 
   let deleting = false;
-  async function remove(entries: CacheEntry[], message: string, action: string, single = false, routine = false) {
+  async function remove(entries: CacheEntry[], message: string, action: string,
+    mode: 'single' | 'cleanup' | 'visible' | 'all' = 'all') {
     if (deleting || !entries.length) return;
     deleting = true;
     let started = false;
@@ -328,7 +360,7 @@ export function activate(context: vscode.ExtensionContext) {
       const protectedRows = () => entries.filter(e => context.globalState.get(protectionKey(e), false));
       const protectedIds = protectedRows().map(e => e.requestId);
       const protectedCount = protectedIds.length;
-      if (protectedCount && routine) {
+      if (protectedCount && mode === 'cleanup') {
         vscode.window.showWarningMessage('Protection changed. Review the plan again.');
         return;
       }
@@ -338,7 +370,7 @@ export function activate(context: vscode.ExtensionContext) {
         message, { modal: true, detail: `Cache folder: ${root}` }, action, preserve
       );
       if ((choice !== action && choice !== preserve) || checkedRoot(entries) !== root) return;
-      if (routine) {
+      if (mode === 'cleanup') {
         const eligible = new Set(groupByTitle(cacheTreeProvider.getEntries())
           .flatMap(g => computeCleanPlan(g.entries)).map(e => e.requestId));
         if (entries.some(e => e.cacheRoot && !eligible.has(e.requestId))) {
@@ -354,6 +386,13 @@ export function activate(context: vscode.ExtensionContext) {
         'Permanently delete protected requests?', { modal: true, detail: protectedIds.join('\n') },
         'Delete Protected Requests') !== 'Delete Protected Requests') return;
       if (checkedRoot(entries) !== root) return;
+      if (mode === 'visible') {
+        const current = new Set(cacheTreeProvider.filteredEntries().map(entry => entry.requestId));
+        if (current.size !== entries.length || entries.some(entry => !current.has(entry.requestId))) {
+          vscode.window.showWarningMessage('Visible requests changed. Review the list and try again.');
+          return;
+        }
+      }
       started = true;
       const ids = entries.map(entry => entry.requestId);
       const result = await vscode.window.withProgress(
@@ -363,7 +402,7 @@ export function activate(context: vscode.ExtensionContext) {
       );
       if (result.failed.length) {
         vscode.window.showWarningMessage(`Removed ${result.removed}. Could not safely remove ${result.failed.join(', ')}.`);
-      } else if (single) {
+      } else if (mode === 'single') {
         vscode.window.showInformationMessage(result.removed
           ? `Deleted cached files for ${ids[0]}.` : `No cached files found for ${ids[0]}.`);
       } else {
@@ -388,6 +427,25 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand('servicex.openCacheRootFolder', async () => {
       await openFolderInNewWindow(resolveConfig().cachePath);
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('servicex.searchCache', () =>
+      searchTransforms(cacheTreeProvider, updateFilterMessage, 'Search Cached Transforms')),
+    vscode.commands.registerCommand('servicex.deleteVisibleCache', async () => {
+      await cacheTreeProvider.ensureLoaded();
+      const entries = cacheTreeProvider.filteredEntries();
+      if (!entries.length) {
+        vscode.window.showInformationMessage('No visible cached transforms to delete.');
+        return;
+      }
+      const total = entries.reduce((sum, entry) => sum + entry.sizeBytes, 0);
+      const count = cacheTreeProvider.getEntries().length;
+      const scope = entries.length === count ? 'This includes the entire cache.' : 'Hidden requests will be kept.';
+      await remove(entries,
+        `Delete ${entries.length} of ${count} cached requests (${formatBytes(total)})? ${scope} This cannot be undone.`,
+        'Delete Visible', 'visible');
     })
   );
 
@@ -425,7 +483,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
       const selected = await previewCleanup(plan, cacheTreeProvider);
       await remove(selected, `Clean ${selected.length} cached request(s) across all groups (${cleanupSummary(selected)})?`,
-        'Clean', false, true);
+        'Clean', 'cleanup');
     })
   );
 
@@ -478,6 +536,8 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   context.subscriptions.push(
+    vscode.commands.registerCommand('servicex.searchDashboard', () =>
+      searchTransforms(dashboardTreeProvider, updateDashboardFilterMessage, 'Search Dashboard')),
     vscode.commands.registerCommand('servicex.openDashboardFilterMenu', () =>
       showFilterMenu(dashboardTreeProvider, updateDashboardFilterMessage, 'No dashboard transforms to filter yet.')
     )
@@ -533,7 +593,7 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand('servicex.deleteFromCache', async (item: RequestItem) => {
       if (!item) return;
-      await remove([item.entry], `Delete cached files for '${item.entry.title}' (${item.entry.requestId})?`, 'Delete', true);
+      await remove([item.entry], `Delete cached files for '${item.entry.title}' (${item.entry.requestId})?`, 'Delete', 'single');
     })
   );
 
@@ -587,7 +647,7 @@ export function activate(context: vscode.ExtensionContext) {
       const selected = await previewCleanup(toDelete, cacheTreeProvider);
       await remove(selected,
         `Delete ${selected.length} cached request(s) for '${item.title}' (${cleanupSummary(selected)})?` + filterWarning,
-        'Delete', false, true);
+        'Delete', 'cleanup');
     })
   );
 

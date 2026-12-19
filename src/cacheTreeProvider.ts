@@ -121,6 +121,7 @@ export type SortDirection = 'asc' | 'desc';
 export type FailureFilter = 'all' | 'withFailures' | 'withoutFailures';
 
 export interface EntryFilters {
+  search?: string;
   status?: Set<string>;
   backend?: Set<string>;
   failures?: FailureFilter;
@@ -130,7 +131,11 @@ export interface EntryFilters {
 
 /** Applies every active filter dimension to a flat list of entries. */
 export function filterEntries(entries: CacheEntry[], filters: EntryFilters): CacheEntry[] {
+  const query = filters.search?.trim().toLowerCase();
   return entries.filter((e) => {
+    if (query && !e.title.toLowerCase().includes(query)) {
+      return false;
+    }
     if (filters.status && !filters.status.has(displayStatus(e))) {
       return false;
     }
@@ -538,6 +543,7 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
   private sizeRequests = new WeakMap<CacheEntry, Promise<number | undefined>>();
   private lateSizes = new WeakMap<CacheEntry, number>();
 
+  private search = '';
   private statusFilter?: Set<string>;
   private backendFilter?: Set<string>;
   private failureFilter: FailureFilter = 'all';
@@ -633,11 +639,22 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
     this._onDidChangeTreeData.fire();
   }
 
+  getSearch(): string {
+    return this.search;
+  }
+
+  setSearch(value: string): void {
+    if (this.search === value.trim()) return;
+    this.search = value.trim();
+    this.redraw();
+  }
+
   hasActiveFilter(): boolean {
-    return !!this.statusFilter || !!this.backendFilter || this.failureFilter !== 'all' || !!this.dateFilter;
+    return !!this.search || !!this.statusFilter || !!this.backendFilter || this.failureFilter !== 'all' || !!this.dateFilter;
   }
 
   clearAllFilters(): void {
+    this.search = '';
     this.statusFilter = undefined;
     this.backendFilter = undefined;
     this.failureFilter = 'all';
@@ -731,6 +748,7 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
       return n <= this.page(backend);
     });
     return filterEntries(visible, {
+      search: this.search,
       status: this.statusFilter,
       backend: this.backendFilter,
       failures: this.failureFilter,

@@ -101,6 +101,7 @@ suite('extension.ts - activation', () => {
 
   test('activate() registers all expected commands', async () => {
     const commands = await vscode.commands.getCommands(true);
+    assert.ok(!commands.includes('servicex.findTransform'));
     for (const id of [
       'servicex.refreshCache',
       'servicex.deleteFromCache',
@@ -125,12 +126,14 @@ suite('extension.ts - activation', () => {
       'servicex.groupDashboardByTitle',
       'servicex.ungroupDashboard',
       'servicex.cancelTransform',
+      'servicex.searchCache',
+      'servicex.searchDashboard',
+      'servicex.deleteVisibleCache',
       'servicex.deleteAllCache',
       'servicex.cleanAllGroups',
       'servicex.watch',
       'servicex.stopWatch',
       'servicex.storage',
-      'servicex.findTransform',
       'servicex.lookup',
       'servicex.loadMore',
       'servicex.protect',
@@ -607,6 +610,72 @@ suite('extension.ts - command handlers', () => {
     // db.json record is included rather than silently skipped.
     assert.deepStrictEqual(deletedIds, ['a', 'b', 'c']);
     assert.ok(infoMessage?.includes('Deleted 3 cached request(s)'));
+  });
+
+  function driveSearch(value: string, accept = true) {
+    let change: (value: string) => void;
+    let submit: () => void;
+    let hide: () => void;
+    stub(vscode.window, 'createInputBox', () => ({
+      value: '',
+      onDidChangeValue(fn: typeof change) { change = fn; },
+      onDidAccept(fn: typeof submit) { submit = fn; },
+      onDidHide(fn: typeof hide) { hide = fn; },
+      show() {
+        this.value = value;
+        change(value);
+        if (accept) submit();
+        else hide();
+      },
+      hide() { hide(); },
+      dispose() {},
+    }));
+  }
+
+  test('Delete Visible combines search with filters and ignores cancelled edits', async () => {
+    await loadFakeCache();
+    driveFilterMenu('backend', [{ label: 'testing3' }]);
+    await vscode.commands.executeCommand('servicex.openFilterMenu');
+    driveSearch('  CHICAGO ');
+    await vscode.commands.executeCommand('servicex.searchCache');
+    driveSearch('testing', false);
+    await vscode.commands.executeCommand('servicex.searchCache');
+    const deleted: string[] = [];
+    stub(cacheDbModule, 'deleteCacheRecords', async (_root: string, ids: string[]) => {
+      deleted.push(...ids);
+      return { removed: ids.length, failed: [] };
+    });
+    stub(vscode.window, 'showInformationMessage', async () => undefined);
+    const prompts: string[] = [];
+    stub(vscode.window, 'showWarningMessage', async (message: string) => {
+      prompts.push(message);
+      return 'Delete Visible';
+    });
+    await vscode.commands.executeCommand('servicex.deleteVisibleCache');
+    assert.deepStrictEqual(prompts, []);
+    driveSearch('ON');
+    await vscode.commands.executeCommand('servicex.searchCache');
+    await vscode.commands.executeCommand('servicex.deleteVisibleCache');
+    assert.match(prompts[0], /1 of 2/);
+    assert.deepStrictEqual(deleted, ['t1']);
+  });
+
+  test('Delete Visible stops if the search is cleared during confirmation', async () => {
+    await loadFakeCache();
+    driveSearch('UCHICAGO');
+    await vscode.commands.executeCommand('servicex.searchCache');
+    let called = false;
+    stub(cacheDbModule, 'deleteCacheRecords', async () => { called = true; });
+    const prompts: string[] = [];
+    stub(vscode.window, 'showWarningMessage', async (message: string) => {
+      prompts.push(message);
+      await vscode.commands.executeCommand('servicex.clearAllFilters');
+      return 'Delete Visible';
+    });
+    await vscode.commands.executeCommand('servicex.deleteVisibleCache');
+    assert.match(prompts[0], /1 of 2/);
+    assert.match(prompts[1], /Visible requests changed/);
+    assert.strictEqual(called, false);
   });
 
   test('servicex.deleteAllCache deletes every loaded entry when confirmed', async () => {

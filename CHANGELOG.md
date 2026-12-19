@@ -2,6 +2,24 @@
 
 All notable changes to the "ServiceX Helper" extension will be documented in this file.
 
+## [0.8.3] - 2026-12-19
+
+### Filter transforms by sample name
+
+- Use the magnifying glass in Cached Transforms or Dashboard to filter by any part of a sample title. Matching ignores capitalization. Searching for `test` no longer includes unrelated samples on a backend such as `testing3`.
+- Combine the search with status, backend, failure and date filters. Press Enter to keep it or Esc to restore the previous search.
+
+### Delete only matching cached transforms
+
+- Review the matching count and size, then choose **… → Delete Visible Cached Transforms**. Matching requests inside collapsed groups are included.
+- The confirmation warns when the entire cache matches. Deletion stops if the matching requests change during confirmation. **Delete All Cached Transforms** still targets the entire cache.
+
+### Monitor and manage runs
+
+- Watch a transform for completion, track downloads and inspect transfer rates and time estimates when available.
+- Review cache storage, configure low-space warnings, protect requests and preview cleanup.
+- Browse dashboard history, look up a request ID, compare queries, inspect failures and export sample lists to Python or JSON.
+
 ## [0.7.0] - 2026-12-14
 
 ### Cache management
