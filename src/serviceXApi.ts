@@ -21,6 +21,9 @@ export interface TransformStatus {
   selection?: string;
   did?: string;
   resultFormat?: string;
+  logUrl?: string;
+  codegen?: string;
+  countsKnown?: boolean;
 }
 
 function decodeJwtExpiry(token: string): number {
@@ -44,6 +47,9 @@ function parseTransformStatus(o: any): TransformStatus {
     selection: o.selection,
     did: o.did,
     resultFormat: o['result-format'],
+    logUrl: o['log-url'],
+    codegen: o.codegen,
+    countsKnown: Number.isInteger(o['files-completed']) && Number.isInteger(o['files-failed']),
   };
 }
 
@@ -177,7 +183,28 @@ export class ServiceXApi {
    * returns undefined rather than throwing when that's missing, letting a
    * caller simply omit size instead of treating it as a hard failure.
    */
-  async getTransformSize(requestId: string): Promise<number | undefined> {
+  async getTransformSize(requestId: string, expected?: number): Promise<number | undefined> {
+    const results = await this.results(requestId);
+    if (!results) return;
+    const successful = results.filter(r => r.transform_status === 'success');
+    if (expected !== undefined && (successful.length !== expected ||
+        successful.some(r => !Number.isSafeInteger(r['total-bytes']) || r['total-bytes'] < 0))) return;
+    return successful.reduce((sum, r) => sum + (r['total-bytes'] ?? 0), 0);
+  }
+
+  /** Expose only safe structured failure metadata, never backend payloads. */
+  async getFailureRows(requestId: string): Promise<string[] | undefined> {
+    const results = await this.results(requestId);
+    return results?.flatMap((row, i) => {
+      if (!['failed', 'failure', 'fatal', 'error'].includes(String(row.transform_status).toLowerCase())) return [];
+      const id = row['file-id'] ?? row.file_id;
+      const code = row['exit-code'] ?? row.exit_code;
+      const name = Number.isSafeInteger(id) ? `File ${id}` : `Result ${i + 1}`;
+      return [Number.isSafeInteger(code) ? `${name} failed (exit ${code})` : `${name} failed`];
+    });
+  }
+
+  private async results(requestId: string): Promise<Record<string, any>[] | undefined> {
     const capabilities = await this.getCapabilities();
     if (!capabilities.includes('poll_local_transformation_results')) {
       return undefined;
@@ -187,9 +214,6 @@ export class ServiceXApi {
       throw new Error(`ServiceX WebAPI error ${res.status}`);
     }
     const body: any = await res.json();
-    const results: any[] = body.results ?? [];
-    return results
-      .filter((r) => r.transform_status === 'success')
-      .reduce((sum, r) => sum + (r['total-bytes'] ?? 0), 0);
+    return Array.isArray(body.results) ? body.results : undefined;
   }
 }

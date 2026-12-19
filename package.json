@@ -2,7 +2,7 @@
   "name": "servicex-vscode-extension",
   "displayName": "ServiceX Helper",
   "description": "Manage ServiceX transform caches and jobs from VS Code",
-  "version": "0.7.0",
+  "version": "0.8.3",
   "publisher": "RogerJanusiak",
   "license": "BSD-3-Clause",
   "icon": "resources/icon.png",
@@ -146,6 +146,76 @@
         "command": "servicex.cleanAllGroups",
         "title": "ServiceX: Clean All Groups",
         "icon": "$(clear-all)"
+      },
+      {
+        "command": "servicex.storage",
+        "title": "ServiceX: Cache Storage Overview",
+        "icon": "$(database)"
+      },
+      {
+        "command": "servicex.exportSamples",
+        "title": "ServiceX: Export Cached Samples",
+        "icon": "$(export)"
+      },
+      {
+        "command": "servicex.loadMore",
+        "title": "ServiceX: Load More Transforms",
+        "icon": "$(add)"
+      },
+      {
+        "command": "servicex.lookup",
+        "title": "ServiceX: Look Up Request ID",
+        "icon": "$(search)"
+      },
+      {
+        "command": "servicex.watch",
+        "title": "ServiceX: Watch Transform…",
+        "icon": "$(bell)"
+      },
+      {
+        "command": "servicex.stopWatch",
+        "title": "ServiceX: Stop Watching",
+        "icon": "$(bell-slash)"
+      },
+      {
+        "command": "servicex.protect",
+        "title": "ServiceX: Protect from Cleanup",
+        "icon": "$(lock)"
+      },
+      {
+        "command": "servicex.unprotect",
+        "title": "ServiceX: Remove Cleanup Protection",
+        "icon": "$(unlock)"
+      },
+      {
+        "command": "servicex.selectCompare",
+        "title": "ServiceX: Select for Comparison",
+        "icon": "$(git-compare)"
+      },
+      {
+        "command": "servicex.compare",
+        "title": "ServiceX: Compare with Selected",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "servicex.failureDetails",
+        "title": "ServiceX: Show Failure Details",
+        "icon": "$(warning)"
+      },
+      {
+        "command": "servicex.searchCache",
+        "title": "ServiceX: Search Cached Transforms",
+        "icon": "$(search)"
+      },
+      {
+        "command": "servicex.searchDashboard",
+        "title": "ServiceX: Search Dashboard",
+        "icon": "$(search)"
+      },
+      {
+        "command": "servicex.deleteVisibleCache",
+        "title": "ServiceX: Delete Visible Cached Transforms",
+        "icon": "$(trash)"
       }
     ],
     "viewsContainers": {
@@ -214,7 +284,7 @@
         {
           "command": "servicex.deleteAllCache",
           "when": "view == servicexCacheView",
-          "group": "3_danger@2"
+          "group": "3_danger@3"
         },
         {
           "command": "servicex.openDashboardFilterMenu",
@@ -245,42 +315,72 @@
           "command": "servicex.clearAllDashboardFilters",
           "when": "view == servicexDashboardView",
           "group": "1_filter"
+        },
+        {
+          "command": "servicex.storage",
+          "when": "view == servicexCacheView",
+          "group": "2_tools"
+        },
+        {
+          "command": "servicex.exportSamples",
+          "when": "view == servicexCacheView",
+          "group": "2_tools"
+        },
+        {
+          "command": "servicex.lookup",
+          "when": "view == servicexCacheView || view == servicexDashboardView",
+          "group": "2_tools"
+        },
+        {
+          "command": "servicex.searchCache",
+          "when": "view == servicexCacheView",
+          "group": "navigation@0"
+        },
+        {
+          "command": "servicex.searchDashboard",
+          "when": "view == servicexDashboardView",
+          "group": "navigation@0"
+        },
+        {
+          "command": "servicex.deleteVisibleCache",
+          "when": "view == servicexCacheView",
+          "group": "3_danger@2"
         }
       ],
       "view/item/context": [
         {
           "command": "servicex.deleteFromCache",
-          "when": "view == servicexCacheView && viewItem == servicexCacheRequest",
+          "when": "view == servicexCacheView && viewItem =~ /^servicexCacheRequest/",
           "group": "inline"
         },
         {
           "command": "servicex.setLabel",
-          "when": "view == servicexCacheView && viewItem == servicexCacheRequest",
+          "when": "view == servicexCacheView && viewItem =~ /^servicexCacheRequest/",
           "group": "0_label@1"
         },
         {
           "command": "servicex.copyRequestId",
-          "when": "view == servicexCacheView && viewItem == servicexCacheRequest",
+          "when": "view == servicexCacheView && viewItem =~ /^servicexCacheRequest/",
           "group": "1_copy@1"
         },
         {
           "command": "servicex.copyFileList",
-          "when": "view == servicexCacheView && viewItem == servicexCacheRequest",
+          "when": "view == servicexCacheView && viewItem =~ /^servicexCacheRequest/",
           "group": "1_copy@2"
         },
         {
           "command": "servicex.showQuery",
-          "when": "view == servicexCacheView && viewItem == servicexCacheRequest",
+          "when": "view == servicexCacheView && viewItem =~ /^servicexCacheRequest/",
           "group": "2_open@1"
         },
         {
           "command": "servicex.openDashboard",
-          "when": "view == servicexCacheView && viewItem == servicexCacheRequest",
+          "when": "view == servicexCacheView && viewItem =~ /^servicexCacheRequest/",
           "group": "2_open@2"
         },
         {
           "command": "servicex.openCacheFolder",
-          "when": "view == servicexCacheView && viewItem == servicexCacheRequest",
+          "when": "view == servicexCacheView && viewItem =~ /^servicexCacheRequest/",
           "group": "2_open@3"
         },
         {
@@ -310,8 +410,77 @@
         },
         {
           "command": "servicex.cancelTransform",
-          "when": "view == servicexDashboardView && viewItem == servicexDashboardRequest-running",
+          "when": "view == servicexDashboardView && viewItem =~ /^servicexDashboardRequest-running/",
           "group": "inline"
+        },
+        {
+          "command": "servicex.watch",
+          "when": "(viewItem =~ /^servicexCacheRequest/ || viewItem =~ /^servicexDashboardRequest/) && !(viewItem =~ /-watching/)",
+          "group": "3_tools"
+        },
+        {
+          "command": "servicex.stopWatch",
+          "when": "(viewItem =~ /^servicexCacheRequest/ || viewItem =~ /^servicexDashboardRequest/) && viewItem =~ /-watching/",
+          "group": "3_tools"
+        },
+        {
+          "command": "servicex.protect",
+          "when": "viewItem =~ /^servicexCacheRequest/ && !(viewItem =~ /-protected/)",
+          "group": "3_tools"
+        },
+        {
+          "command": "servicex.unprotect",
+          "when": "viewItem =~ /^servicexCacheRequest/ && viewItem =~ /-protected/",
+          "group": "3_tools"
+        },
+        {
+          "command": "servicex.selectCompare",
+          "when": "(viewItem =~ /^servicexCacheRequest/ || viewItem =~ /^servicexDashboardRequest/)",
+          "group": "3_tools"
+        },
+        {
+          "command": "servicex.compare",
+          "when": "(viewItem =~ /^servicexCacheRequest/ || viewItem =~ /^servicexDashboardRequest/)",
+          "group": "3_tools"
+        },
+        {
+          "command": "servicex.failureDetails",
+          "when": "(viewItem =~ /^servicexCacheRequest/ || viewItem =~ /^servicexDashboardRequest/)",
+          "group": "3_tools"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "servicex.loadMore",
+          "when": "false"
+        },
+        {
+          "command": "servicex.watch",
+          "when": "false"
+        },
+        {
+          "command": "servicex.stopWatch",
+          "when": "false"
+        },
+        {
+          "command": "servicex.protect",
+          "when": "false"
+        },
+        {
+          "command": "servicex.unprotect",
+          "when": "false"
+        },
+        {
+          "command": "servicex.selectCompare",
+          "when": "false"
+        },
+        {
+          "command": "servicex.compare",
+          "when": "false"
+        },
+        {
+          "command": "servicex.failureDetails",
+          "when": "false"
         }
       ]
     },
@@ -337,6 +506,12 @@
           "type": "boolean",
           "default": false,
           "description": "Keep the generated MetaData(...) wrappers in the query shown by \"Show Query\". func_adl's backend packages add one per C++ type and method the query touches - often dozens - so they are removed by default."
+        },
+        "servicex.minimumFreeSpaceGB": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "Warn when available cache volume space drops below this many GiB. Zero disables warnings."
         }
       }
     }

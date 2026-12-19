@@ -147,6 +147,13 @@ suite('cacheTreeProvider.ts - groupByTitle', () => {
 });
 
 suite('cacheTreeProvider.ts - filterEntries', () => {
+  test('search matches only sample titles, even on a testing backend', () => {
+    const match = makeEntry({ title: 'MyTestSample', backend: 'testing3' });
+    const other = makeEntry({ title: 'Muon', backend: 'testing3', label: 'test',
+      requestId: 'test-id', codegen: 'test', status: 'Testing' });
+    assert.deepStrictEqual(filterEntries([other, match], { search: ' test ' }), [match]);
+  });
+
   test('filters by status', () => {
     const complete = makeEntry({ requestId: 'c', status: 'Complete' });
     const fatal = makeEntry({ requestId: 'f', status: 'Fatal' });

@@ -51,6 +51,9 @@ export function clearServiceXApiCache(): void {
 }
 
 export interface CacheEntry {
+  transferDetails?: string[];
+  protected?: boolean;
+  watching?: boolean;
   cacheRoot?: string;
   localWarning?: string;
   checking?: boolean;
@@ -118,6 +121,7 @@ export type SortDirection = 'asc' | 'desc';
 export type FailureFilter = 'all' | 'withFailures' | 'withoutFailures';
 
 export interface EntryFilters {
+  search?: string;
   status?: Set<string>;
   backend?: Set<string>;
   failures?: FailureFilter;
@@ -127,7 +131,11 @@ export interface EntryFilters {
 
 /** Applies every active filter dimension to a flat list of entries. */
 export function filterEntries(entries: CacheEntry[], filters: EntryFilters): CacheEntry[] {
+  const query = filters.search?.trim().toLowerCase();
   return entries.filter((e) => {
+    if (query && !e.title.toLowerCase().includes(query)) {
+      return false;
+    }
     if (filters.status && !filters.status.has(displayStatus(e))) {
       return false;
     }
@@ -314,7 +322,7 @@ export function computeCleanPlan(entries: CacheEntry[]): CacheEntry[] {
 
   const cancelledOrFailed = entries.filter((e) => !e.stale && ['Canceled', 'Fatal', 'Bad Dataset'].includes(e.status));
 
-  return [...staleComplete, ...cancelledOrFailed];
+  return [...staleComplete, ...cancelledOrFailed].filter(e => !e.protected);
 }
 
 /** A plain informational row with no children - used for empty/error states. */
@@ -342,7 +350,7 @@ function isAwaitingDownload(entry: CacheEntry): boolean {
   return entry.status === 'Complete' && entry.awaitingDownload === true;
 }
 
-function displayStatus(entry: CacheEntry): string {
+export function displayStatus(entry: CacheEntry): string {
   if (entry.status === 'Complete' && entry.filesFailed > 0) return 'Complete with failures';
   if (isAwaitingDownload(entry)) {
     return (entry.downloadedFiles ?? 0) > 0 ? 'Downloading' : 'Waiting for Download';
@@ -360,6 +368,8 @@ export class RequestItem extends vscode.TreeItem {
   constructor(public readonly entry: CacheEntry, options?: { showTitle?: boolean; contextValue?: string }) {
     super(displayStatus(entry), vscode.TreeItemCollapsibleState.Collapsed);
     this.description =
+      (entry.watching ? 'Watching · ' : '') +
+      (entry.protected ? 'Protected · ' : '') +
       (entry.label ? `${entry.label} · ` : '') +
       (options?.showTitle ? `${entry.title} · ` : '') +
       `${padDateTime(formatDateTime(entry.submitTime))} → ${formatDateTime(entry.finishTime)}`;
@@ -381,7 +391,8 @@ export class RequestItem extends vscode.TreeItem {
     if (entry.stale || entry.localWarning) {
       this.iconPath = new vscode.ThemeIcon('warning');
     }
-    this.contextValue = options?.contextValue ?? 'servicexCacheRequest';
+    this.contextValue = (options?.contextValue ?? 'servicexCacheRequest') +
+      (entry.protected ? '-protected' : '') + (entry.watching ? '-watching' : '');
     // requestId is a real backend-issued id, already globally unique - a
     // stable id here is what lets a soft refresh (see TitleGroupItem above)
     // update this row's contents in place instead of collapsing it.
@@ -409,6 +420,7 @@ export function buildRequestDetails(entry: CacheEntry): RequestDetailItem[] {
       `Files: Complete ${entry.filesCompleted} · Failed ${entry.filesFailed} · Total ${entry.files}`
     ),
   ];
+  for (const line of entry.transferDetails ?? []) details.push(new RequestDetailItem(line));
   if (entry.localWarning) details.push(new RequestDetailItem(entry.localWarning));
   if (entry.stale) details.push(new RequestDetailItem('Status unavailable. Refresh to check again.'));
   if (!entry.stale && (!isTerminalStatus(entry.status) || isAwaitingDownload(entry))) {
@@ -440,7 +452,7 @@ export function buildRequestDetails(entry: CacheEntry): RequestDetailItem[] {
   return details;
 }
 
-type CacheNode = BackendGroupItem | TitleGroupItem | RequestItem | RequestDetailItem | MessageItem;
+export type CacheNode = BackendGroupItem | TitleGroupItem | RequestItem | RequestDetailItem | MessageItem;
 
 /** One backend a source considered, independent of whether it actually
  *  contributed any entries - the difference between "queried fine, just
@@ -453,6 +465,7 @@ export interface BackendStatus {
 }
 
 export interface FetchResult {
+  history?: CacheEntry[];
   /** Local preview rows can be displayed before backend lookups settle. */
   pending?: Promise<CacheEntry[]>;
   entries: CacheEntry[];
@@ -514,6 +527,11 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
 
   private readonly initialLoad = new vscode.EventEmitter<void>();
   readonly onDidLoad = this.initialLoad.event;
+  get hasSnapshot(): boolean { return this.loaded; }
+
+  private readonly pages = new Map<string, number>();
+  private readonly parents = new WeakMap<CacheNode, CacheNode>();
+  private readonly children = new WeakMap<CacheNode, CacheNode[]>();
   private rootNodes: CacheNode[] = [];
   private rawEntries: CacheEntry[] = [];
   private backendStatuses: BackendStatus[] = [];
@@ -525,6 +543,7 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
   private sizeRequests = new WeakMap<CacheEntry, Promise<number | undefined>>();
   private lateSizes = new WeakMap<CacheEntry, number>();
 
+  private search = '';
   private statusFilter?: Set<string>;
   private backendFilter?: Set<string>;
   private failureFilter: FailureFilter = 'all';
@@ -620,11 +639,22 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
     this._onDidChangeTreeData.fire();
   }
 
+  getSearch(): string {
+    return this.search;
+  }
+
+  setSearch(value: string): void {
+    if (this.search === value.trim()) return;
+    this.search = value.trim();
+    this.redraw();
+  }
+
   hasActiveFilter(): boolean {
-    return !!this.statusFilter || !!this.backendFilter || this.failureFilter !== 'all' || !!this.dateFilter;
+    return !!this.search || !!this.statusFilter || !!this.backendFilter || this.failureFilter !== 'all' || !!this.dateFilter;
   }
 
   clearAllFilters(): void {
+    this.search = '';
     this.statusFilter = undefined;
     this.backendFilter = undefined;
     this.failureFilter = 'all';
@@ -657,7 +687,7 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
   /**
    * Merges `patch` into the currently-loaded entry matching `requestId` and
    * re-renders from already-held data, with no network call of its own -
-   * used by the dashboard's live-polling loop (extension.ts) to keep an
+   * used by the shared live-polling loop (monitor.ts) to keep an
    * expanded running row's status/progress/size current between full
    * refreshes. Returns false without doing anything if that entry isn't
    * currently loaded (e.g. a refresh in the meantime dropped it), which the
@@ -678,8 +708,47 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
     return true;
   }
 
-  private filteredEntries(): CacheEntry[] {
-    return filterEntries(this.rawEntries, {
+  private page(backend: string) {
+    return this.pages.get(backend) ?? DASHBOARD_ENTRIES_PER_BACKEND_LIMIT;
+  }
+
+  includeLookup(entry: CacheEntry) {
+    const existing = this.rawEntries.findIndex(e => e.requestId === entry.requestId && e.backend === entry.backend);
+    if (existing < 0) this.rawEntries.unshift(entry);
+    else this.rawEntries[existing] = entry;
+    const backend = this.backendStatuses.find(b => b.name === entry.backend);
+    if (backend) backend.error = undefined;
+    this.redraw();
+  }
+
+  loadMore(backend: string, all = false): void {
+    this.pages.set(backend, all ? Infinity : this.page(backend) + DASHBOARD_ENTRIES_PER_BACKEND_LIMIT);
+    this.redraw();
+  }
+
+  private withHistory(nodes: CacheNode[], backend?: string): CacheNode[] {
+    if (!backend || !this.source.groupByBackend) return nodes;
+    const total = this.rawEntries.filter(e => e.backend === backend).length;
+    const limit = this.page(backend);
+    if (total <= limit) return nodes;
+    const more = new MessageItem(`Load More · ${limit} of ${total} loaded`, 'add');
+    more.description = this.hasActiveFilter() ? 'Filters apply to loaded rows' : undefined;
+    more.command = { title: 'Load More', command: 'servicex.loadMore', arguments: [backend] };
+    const all = new MessageItem('Show all fetched requests', 'list-unordered');
+    all.command = { title: 'Show All', command: 'servicex.loadMore', arguments: [backend, true] };
+    return [...nodes, more, all];
+  }
+
+  filteredEntries(): CacheEntry[] {
+    const counts = new Map<string, number>();
+    const visible = !this.source.groupByBackend ? this.rawEntries : this.rawEntries.filter(entry => {
+      const backend = entry.backend ?? '';
+      const n = (counts.get(backend) ?? 0) + 1;
+      counts.set(backend, n);
+      return n <= this.page(backend);
+    });
+    return filterEntries(visible, {
+      search: this.search,
       status: this.statusFilter,
       backend: this.backendFilter,
       failures: this.failureFilter,
@@ -737,7 +806,15 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
    * title-grouped/flat structure. Each tab's own children are built lazily in
    * getChildren() via the same buildEntryNodes() helper.
    */
+  decorate?: (entry: CacheEntry) => void;
+
+  redraw(): void {
+    this.rebuildTree();
+    this._onDidChangeTreeData.fire();
+  }
+
   private rebuildTree(): void {
+    if (this.decorate) this.rawEntries.forEach(this.decorate);
     const filtered = this.filteredEntries();
 
     this.rootNodes =
@@ -745,7 +822,7 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
         ? this.backendStatuses.map(
             (b) => new BackendGroupItem(b.name, filtered.filter((e) => e.backend === b.name), b.error)
           )
-        : this.buildEntryNodes(filtered, this.rawEntries);
+        : this.withHistory(this.buildEntryNodes(filtered, this.rawEntries), this.backendStatuses[0]?.name);
   }
 
   getTreeItem(element: CacheNode): vscode.TreeItem {
@@ -777,7 +854,7 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
     try {
       const result = await this.source.fetchEntries(active, publish);
       if (!active()) return;
-      this.rawEntries = result.entries;
+      this.rawEntries = result.history ?? result.entries;
       this.backendStatuses = result.backends ?? [];
       this.rebuildTree();
       this.loaded = true;
@@ -819,7 +896,40 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
     })]);
   }
 
+  getParent(element: CacheNode): CacheNode | undefined {
+    return this.parents.get(element);
+  }
+
+  async locate(entry: CacheEntry): Promise<RequestItem | undefined> {
+    const matches = (e: CacheEntry) => e.requestId === entry.requestId && e.backend === entry.backend;
+    if (this.source.groupByBackend && entry.backend) {
+      const index = this.rawEntries.filter(e => e.backend === entry.backend).findIndex(matches);
+      if (index >= this.page(entry.backend)) {
+        this.pages.set(entry.backend, Math.ceil((index + 1) / DASHBOARD_ENTRIES_PER_BACKEND_LIMIT) * DASHBOARD_ENTRIES_PER_BACKEND_LIMIT);
+        this.redraw();
+      }
+    }
+    let nodes = await this.getChildren();
+    const backend = nodes.find(n => n instanceof BackendGroupItem && n.backend === entry.backend);
+    if (backend) nodes = await this.getChildren(backend);
+    const group = nodes.find(n => n instanceof TitleGroupItem && n.entries.some(matches));
+    if (group) nodes = await this.getChildren(group);
+    return nodes.find((n): n is RequestItem => n instanceof RequestItem && matches(n.entry));
+  }
+
   async getChildren(element?: CacheNode): Promise<CacheNode[]> {
+    if (element instanceof BackendGroupItem || element instanceof TitleGroupItem) {
+      const cached = this.children.get(element);
+      if (cached) return cached;
+      const rows = await this.buildChildren(element);
+      for (const child of rows) this.parents.set(child, element);
+      this.children.set(element, rows);
+      return rows;
+    }
+    return this.buildChildren(element);
+  }
+
+  private async buildChildren(element?: CacheNode): Promise<CacheNode[]> {
     if (element instanceof BackendGroupItem) {
       if (element.error) {
         return [new MessageItem(element.error, 'error')];
@@ -828,7 +938,7 @@ export class CacheTreeProvider implements vscode.TreeDataProvider<CacheNode> {
         element.entries,
         this.rawEntries.filter((e) => e.backend === element.backend)
       );
-      return nodes.length ? nodes : [new MessageItem(`No transforms found on ${element.backend}.`)];
+      return this.withHistory(nodes.length ? nodes : [new MessageItem(`No transforms found on ${element.backend}.`)], element.backend);
     }
     if (element instanceof TitleGroupItem) {
       return element.entries.map((e) => new RequestItem(e, { contextValue: this.requestContextValue(e) }));
@@ -1046,7 +1156,8 @@ async function fetchDashboardTransformSize(entry: CacheEntry): Promise<number | 
 const DASHBOARD_ENTRIES_PER_BACKEND_LIMIT = 30;
 
 function mostRecentFirst(statuses: TransformStatus[]): TransformStatus[] {
-  return [...statuses].sort((a, b) => (b.submitTime?.getTime() ?? 0) - (a.submitTime?.getTime() ?? 0));
+  return [...statuses].sort((a, b) => (b.submitTime?.getTime() ?? 0) - (a.submitTime?.getTime() ?? 0)
+    || a.requestId.localeCompare(b.requestId));
 }
 
 async function fetchDashboardEntries(active = () => true): Promise<FetchResult> {
@@ -1060,7 +1171,7 @@ async function fetchDashboardEntries(active = () => true): Promise<FetchResult> 
         const statuses = await readStatus(() => getServiceXApi(e).getAllTransforms(), active);
         return {
           name: e.name,
-          statuses: mostRecentFirst(statuses).slice(0, DASHBOARD_ENTRIES_PER_BACKEND_LIMIT),
+          statuses: mostRecentFirst(Array.from(new Map(statuses.map(s => [s.requestId, s])).values())),
           error: undefined as Error | undefined,
         };
       } catch (err) {
@@ -1078,7 +1189,9 @@ async function fetchDashboardEntries(active = () => true): Promise<FetchResult> 
   }
 
   return {
-    entries: results.flatMap(({ name, statuses }) => statuses.map((s) => dashboardEntry(s, name))),
+    history: results.flatMap(({ name, statuses }) => statuses.map(s => dashboardEntry(s, name))),
+    entries: results.flatMap(({ name, statuses }) =>
+      statuses.slice(0, DASHBOARD_ENTRIES_PER_BACKEND_LIMIT).map(s => dashboardEntry(s, name))),
     // Every configured backend, not just ones that returned entries - so
     // BackendGroupItem can give a failed or genuinely-empty backend its own
     // tab instead of it just disappearing from the tree.
@@ -1086,7 +1199,7 @@ async function fetchDashboardEntries(active = () => true): Promise<FetchResult> 
   };
 }
 
-function dashboardEntry(remote: TransformStatus, backend: string): CacheEntry {
+export function dashboardEntry(remote: TransformStatus, backend: string): CacheEntry {
   return {
     requestId: remote.requestId,
     title: remote.title || 'No Title',
